@@ -5,6 +5,10 @@ import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
+import com.smithofbits.voxsmith.speech.prepareSpeech
+import com.smithofbits.voxsmith.speech.speechChunks
+import com.smithofbits.voxsmith.voice.GatedChunk
+import com.smithofbits.voxsmith.voice.SpeechQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +27,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1052,6 +1057,129 @@ class ConversationTest {
         }
     }
 
+    @Test
+    fun chunkedMarkdownReplyWaitsForLastChunkSettlesOnceKeepsTranscriptAndAudio() = runTest {
+        val c = ChunkedFixture(this)
+        assertTrue(c.reply.length > 1_200)
+        assertFalse(c.prepared.contains("```"))
+        val expected = speechChunks(c.prepared, 600).toList()
+        assertTrue(expected.size >= 2)
+        startChunkedTurn(c)
+        assertEquals(listOf(Line(true, "Go"), Line(false, c.reply)), c.conversation.state.value.transcript)
+        assertEquals(listOf(c.prepared), c.f.output.spoken)
+        for (index in expected.indices) {
+            val chunk = c.chunks[index]
+            assertEquals(expected[index], chunk.text)
+            completeAndRun(chunk.synth)
+            assertEquals(1, chunk.playCalls)
+            assertEquals(Phase.Speaking, c.conversation.state.value.phase)
+            completeAndRun(chunk.play)
+            assertEquals(1, chunk.releaseCalls)
+        }
+        assertEquals(Phase.Waiting to 1, c.conversation.state.value.phase to c.f.input.captures.size)
+        assertEquals(Triple(1, 0, 2), Triple(c.f.audio.acquireCalls, c.f.audio.releaseCalls, c.f.audio.selected.value))
+        finishSettle(c.f)
+        finishCall(c)
+    }
+
+    @Test
+    fun stopSpeakingDuringChunksPreventsFutureChunksAndKeepsCallAudio() = runTest {
+        val c = ChunkedFixture(this)
+        startChunkedTurn(c)
+        completeAndRun(c.chunks[0].synth)
+        val first = c.chunks[0]
+        val pending = c.chunks[1]
+        assertEquals(1 to 1, first.playCalls to pending.synthCalls)
+        assertEquals(0, pending.playCalls)
+        c.conversation.stopSpeaking()
+        val stopped = c.conversation.state.value
+        assertEquals(Phase.Waiting to true, stopped.phase to stopped.active)
+        assertEquals(1 to 0, c.f.output.stopCalls to c.f.audio.releaseCalls)
+        assertEquals(2, c.f.audio.selected.value)
+        runCurrent()
+        assertEquals(1 to 1, first.releaseCalls to pending.releaseCalls)
+        val created = c.chunks.size
+        first.play.complete(Unit)
+        pending.synth.complete(Unit)
+        runCurrent()
+        assertEquals(created to 0, c.chunks.size to pending.playCalls)
+        finishSettle(c.f)
+        assertEquals(listOf(c.prepared), c.f.output.spoken)
+        finishCall(c)
+    }
+
+    @Test
+    fun endDuringChunkedPlaybackPreventsFutureChunksAndReleasesAudio() = runTest {
+        val c = ChunkedFixture(this)
+        startChunkedTurn(c)
+        completeAndRun(c.chunks[0].synth)
+        val first = c.chunks[0]
+        val pending = c.chunks[1]
+        assertEquals(1 to 1, first.playCalls to pending.synthCalls)
+        c.conversation.end()
+        val ending = c.conversation.state.value
+        assertEquals(Triple(Phase.Ending, false, true), Triple(ending.phase, ending.active, ending.transcript.isEmpty()))
+        assertEquals(listOf(1, 1, 1, 1), listOf(c.f.input.stopCalls, c.f.output.stopCalls, c.f.output.closeCalls, c.f.audio.releaseCalls))
+        runCurrent()
+        val created = c.chunks.size
+        first.play.complete(Unit)
+        pending.synth.complete(Unit)
+        c.f.input.completePending()
+        advanceUntilIdle()
+        assertEquals(Phase.Ready to 1, c.conversation.state.value.phase to c.f.audio.releaseCalls)
+        assertEquals(created to 0, c.chunks.size to pending.playCalls)
+        assertEquals(1 to 1, first.releaseCalls to pending.releaseCalls)
+    }
+
+    @Test
+    fun chunkPlaybackFailureExitsSpeakingWithSafeErrorAndReleasesResources() = runTest {
+        val c = ChunkedFixture(this)
+        assertTrue(speechChunks(c.prepared, 600).toList().size >= 3)
+        startChunkedTurn(c)
+        completeAndRun(c.chunks[0].synth)
+        completeAndRun(c.chunks[0].play)
+        completeAndRun(c.chunks[1].synth)
+        val pending = c.chunks[2]
+        assertEquals(1, pending.synthCalls)
+        c.chunks[1].play.completeExceptionally(VoiceFailure("Speech playback failed. Try again."))
+        advanceUntilIdle()
+        val failed = c.conversation.state.value
+        assertEquals(Phase.Error to false, failed.phase to failed.active)
+        assertEquals("Speech playback failed. Try again." to true, failed.error to failed.transcript.isEmpty())
+        assertEquals(listOf(1, 1, 1, 1), listOf(c.f.input.stopCalls, c.f.output.stopCalls, c.f.output.closeCalls, c.f.audio.releaseCalls))
+        val created = c.chunks.size
+        c.chunks.forEach { it.synth.complete(Unit) }
+        runCurrent()
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(Phase.Error to created, c.conversation.state.value.phase to c.chunks.size)
+        assertEquals(0, pending.playCalls)
+        assertTrue(c.chunks.all { it.releaseCalls == 1 })
+    }
+
+    @Test
+    fun stopSpeakingWhilePreparingNeverStartsLateOutput() = runTest {
+        var late: Continuation<String>? = null
+        val f = Fixture(this) { _: String ->
+            suspendCoroutine<String> { continuation -> late = continuation }
+        }
+        f.remote.turnFactory = { flowOf(TurnUpdate.Finished("Late reply")) }
+        val conversation = f.conversation
+        conversation.start("ses_1", "en-US", 1f, hasMic = true)
+        advanceUntilIdle()
+        f.input.complete(0, "Go")
+        runCurrent()
+        assertEquals(Phase.Speaking, conversation.state.value.phase)
+        val continuation = requireNotNull(late)
+        conversation.stopSpeaking()
+        continuation.resume("late prepared output")
+        runCurrent()
+        assertTrue(f.output.spoken.isEmpty() && f.output.speaks.isEmpty())
+        finishSettle(f)
+        conversation.end()
+        f.input.completePending()
+        advanceUntilIdle()
+    }
     private fun assertMsgId(promptId: String) {
         assertTrue(promptId.startsWith("msg_"))
         val raw = promptId.removePrefix("msg_")
@@ -1059,7 +1187,10 @@ class ConversationTest {
         assertNotNull(UUID.fromString(raw))
     }
 
-    private class Fixture(scope: CoroutineScope) {
+    private class Fixture(
+        scope: CoroutineScope,
+        private val prepare: suspend (String) -> String = { "speech:$it" },
+    ) {
         val input = FakeVoiceInput()
         val output = FakeVoiceOutput()
         val audio = FakeCallAudio()
@@ -1067,7 +1198,7 @@ class ConversationTest {
         val prepared = mutableListOf<String>()
         val conversation = Conversation(scope, remote, input, output, audio) { text ->
             prepared += text
-            "speech:$text"
+            prepare(text)
         }
     }
 
@@ -1126,6 +1257,8 @@ class ConversationTest {
         var prepareFailure: Throwable? = null
         var speakFailure: Throwable? = null
         var autoSpeak = true
+        var speakHook: (suspend (String) -> Unit)? = null
+        var stopHook: (() -> Unit)? = null
         val prepares = mutableListOf<Pair<String, Float>>()
         val spoken = mutableListOf<String>()
         val speaks = mutableListOf<Speak>()
@@ -1140,6 +1273,10 @@ class ConversationTest {
         override suspend fun speak(text: String) {
             spoken += text
             speakFailure?.let { throw it }
+            speakHook?.let { hook ->
+                hook(text)
+                return
+            }
             if (autoSpeak) return
             val speak = Speak(text)
             speaks += speak
@@ -1148,6 +1285,7 @@ class ConversationTest {
 
         override fun stop() {
             stopCalls++
+            stopHook?.invoke()
         }
 
         override fun close() {
@@ -1157,6 +1295,57 @@ class ConversationTest {
         fun completeSpeak(index: Int) {
             speaks[index].continuation!!.resume(Unit)
         }
+    }
+
+    private class ChunkedFixture(scope: CoroutineScope) {
+        val reply = buildString {
+            append("# Results\n\n")
+            repeat(32) { append("- Segment $it keeps **useful prose** and context.\n") }
+            append("Read [the guide](https://example.com/guide).\n\n")
+            append("```kotlin\nval hidden = 42\n```\n")
+            append("Final closing sentence about the outcome.")
+        }
+        val prepared = prepareSpeech(reply)
+        val f = Fixture(scope) { prepareSpeech(it) }
+        val conversation = f.conversation
+        val chunks = mutableListOf<GatedChunk>()
+
+        init {
+            val queue = SpeechQueue { text -> GatedChunk(text).also { chunks += it } }
+            f.output.speakHook = { text -> queue.speak(speechChunks(text, 600)) }
+            f.output.stopHook = { queue.stop() }
+        }
+    }
+
+    private fun TestScope.completeAndRun(gate: CompletableDeferred<Unit>) {
+        gate.complete(Unit)
+        runCurrent()
+    }
+
+    private suspend fun TestScope.startChunkedTurn(c: ChunkedFixture) {
+        c.f.remote.turnFactory = { flowOf(TurnUpdate.Finished(c.reply)) }
+        c.conversation.start("ses_1", "en-US", 1f, hasMic = true)
+        advanceUntilIdle()
+        assertTrue(c.f.audio.select(2))
+        c.f.input.complete(0, "Go")
+        runCurrent()
+        assertEquals(Phase.Speaking, c.conversation.state.value.phase)
+    }
+
+    private fun TestScope.finishSettle(f: Fixture) {
+        advanceTimeBy(Conversation.ACOUSTIC_SETTLE_MS - 1)
+        runCurrent()
+        assertEquals(1, f.input.captures.size)
+        advanceTimeBy(1)
+        advanceUntilIdle()
+        assertEquals(Phase.Listening, f.conversation.state.value.phase)
+        assertEquals(2, f.input.captures.size)
+    }
+
+    private fun TestScope.finishCall(c: ChunkedFixture) {
+        c.conversation.end()
+        c.f.input.completePending()
+        advanceUntilIdle()
     }
 
     private class FakeCallAudio : CallAudio {

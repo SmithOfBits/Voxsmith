@@ -60,7 +60,7 @@ class PrepareSpeechTest {
         assertEquals("", prepareSpeech("a.".repeat(16_000)))
         assertEquals("", prepareSpeech("a".repeat(32_000)))
         val longWords = prepareSpeech("word ".repeat(8_000))
-        assertTrue(longWords.length <= 1_200)
+        assertEquals("word ".repeat(7_999) + "word", longWords)
     }
 
     @Test
@@ -204,18 +204,110 @@ class PrepareSpeechTest {
     }
 
     @Test
-    fun boundsSpeechLengthAtNaturalEnding() {
+    fun retainsFullSpeechWithoutOldLengthCutoff() {
         val sentences = prepareSpeech("This is a sentence. ".repeat(200))
-        assertTrue(sentences.length <= 1_200)
+        assertEquals("This is a sentence. ".repeat(199) + "This is a sentence.", sentences)
         assertTrue(sentences.endsWith("."))
 
         val words = prepareSpeech("word ".repeat(400))
-        assertTrue(words.length <= 1_200)
-        assertTrue(words.endsWith("\u2026"))
-        assertFalse(words.endsWith(" \u2026"))
+        assertEquals("word ".repeat(399) + "word", words)
+        assertFalse(words.endsWith("\u2026"))
 
         val huge = prepareSpeech("Hello. " + "word ".repeat(20_000))
+        assertEquals("Hello. " + "word ".repeat(19_999) + "word", huge)
         assertTrue(huge.startsWith("Hello."))
-        assertTrue(huge.length <= 1_200)
+    }
+
+    @Test
+    fun retainsLongWordsRepeatedWordsGreekAndEmojiProse() {
+        val longWord = "pneumonoultramicroscopicsilicovolcanoconiosis" +
+            "antidisestablishmentarianism" +
+            "supercalifragilisticexpialidocious"
+        assertTrue(longWord.length > 80)
+        assertEquals(longWord, prepareSpeech(longWord))
+        assertEquals("Say $longWord now.", prepareSpeech("Say $longWord now."))
+        assertEquals("Say $longWord.", prepareSpeech("Say $longWord."))
+        assertEquals("Say ($longWord)!", prepareSpeech("Say ($longWord)!"))
+
+        val longGreek = "καλημέρα".repeat(15)
+        assertEquals("Λέμε $longGreek τέλος.", prepareSpeech("Λέμε $longGreek τέλος."))
+
+        val repeatedWord = "word".repeat(1_250)
+        assertEquals(repeatedWord, prepareSpeech(repeatedWord))
+        val repeatedGreek = "αβγ".repeat(1_500)
+        assertEquals("Here $repeatedGreek end.", prepareSpeech("Here $repeatedGreek end."))
+        val greekEmoji = "καλημέρα😀".repeat(100)
+        assertEquals("Unicode $greekEmoji end.", prepareSpeech("Unicode $greekEmoji end."))
+    }
+
+    @Test
+    fun dropsOpaqueTechnicalRunsButKeepsSurroundingProse() {
+        val base64 = "QWxhZGRpbjpvcGVuIHNlc2FtZQ==".repeat(200)
+        assertTrue(base64.length > 80)
+        assertEquals("", prepareSpeech(base64))
+        assertEquals("Remove this now.", prepareSpeech("Remove $base64 this now."))
+
+        val hexBlob = "0123456789abcdef".repeat(100)
+        assertEquals("", prepareSpeech(hexBlob))
+        assertEquals("Keep this.", prepareSpeech("Keep $hexBlob this."))
+    }
+
+    @Test
+    fun retainsWholeInputBeyondOldLimitAndDropsLateFence() {
+        val filler = "word ".repeat(7_000)
+        val text = "Start. " + filler + " End."
+        val result = prepareSpeech(text)
+        assertEquals("Start. " + "word ".repeat(6_999) + "word End.", result)
+
+        val fenceBody = "val secret = 1\n".repeat(2_500)
+        assertTrue(fenceBody.length > 32_768)
+        val fenced = prepareSpeech("Before.\n```kotlin\n" + fenceBody + "```\nAfter.")
+        assertEquals("Before.\nAfter.", fenced)
+        assertFalse(fenced.contains("secret"))
+        assertFalse(fenced.contains("```"))
+    }
+
+    @Test
+    fun keepsNumberedItemsAndParagraphsInOrder() {
+        val items = (1..12).joinToString("\n") { i -> "$i. Item number $i has a short sentence." }
+        val expectedItems = (1..12).joinToString("\n") { i -> "Item number $i has a short sentence." }
+        assertEquals(expectedItems, prepareSpeech(items))
+
+        val paragraphs = prepareSpeech(
+            "First paragraph one.\n\nSecond paragraph two.\n\nThird paragraph three."
+        )
+        assertEquals(
+            "First paragraph one.\nSecond paragraph two.\nThird paragraph three.",
+            paragraphs,
+        )
+    }
+
+    @Test
+    fun retainsTextBelowAtAndAboveOldSpeechLimit() {
+        val below = (1..240).joinToString(" ") { "word" }
+        assertEquals(1_199, below.length)
+        assertEquals(below, prepareSpeech(below))
+
+        val exact = "word ".repeat(239) + "wordx"
+        assertEquals(1_200, exact.length)
+        assertEquals(exact, prepareSpeech(exact))
+
+        val over = "word ".repeat(240) + "extra"
+        assertTrue(over.length > 1_200)
+        assertEquals(over, prepareSpeech(over))
+
+        val fiveK = "word ".repeat(999) + "word."
+        assertEquals(5_000, fiveK.length)
+        assertEquals(fiveK, prepareSpeech(fiveK))
+
+        val twentyK = "word ".repeat(3_999) + "word."
+        assertEquals(20_000, twentyK.length)
+        assertEquals(twentyK, prepareSpeech(twentyK))
+    }
+
+    @Test
+    fun retainsMixedEnglishAndGreekPunctuationAndProse() {
+        val text = "First sentence. Δεύτερη πρόταση\u037E Τρίτη\u0387 Final question?"
+        assertEquals(text, prepareSpeech(text))
     }
 }

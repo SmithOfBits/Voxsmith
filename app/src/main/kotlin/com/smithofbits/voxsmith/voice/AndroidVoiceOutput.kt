@@ -10,6 +10,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.smithofbits.voxsmith.core.VoiceFailure
 import com.smithofbits.voxsmith.core.VoiceOutput
+import com.smithofbits.voxsmith.speech.speechChunks
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -23,8 +24,8 @@ import kotlin.coroutines.resumeWithException
 /**
  * Offline-only TTS output. The engine is created lazily, configured with a local
  * communication voice, and shut down by close(); a later prepare() creates a fresh engine.
- * Each reply is synthesized into an anonymous RAM descriptor and played by an app-owned
- * MediaPlayer so playback stays under Voxsmith's UID and communication audio attributes.
+ * Each reply is chunked, synthesized into an anonymous RAM descriptor, and played by an
+ * app-owned MediaPlayer so playback stays under Voxsmith's UID and communication attributes.
  */
 class AndroidVoiceOutput(
     context: Context,
@@ -40,46 +41,46 @@ class AndroidVoiceOutput(
     private var tts: TextToSpeech? = null
     private var prepared = false
     private var activeInit: InitOperation? = null
-    private var activeSpeak: SpeakOperation? = null
+    private var activeSynthesis: SynthesisOperation? = null
+    private val speechQueue = SpeechQueue { text -> AndroidSpeechChunk(text) }
 
     private val progressListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
 
         override fun onDone(utteranceId: String?) {
-            onCurrentUtterance(utteranceId) { operation ->
-                onSynthesisDone(operation)
+            onCurrentSynthesis(utteranceId) { operation ->
+                finishSynthesis(operation)
             }
         }
 
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String?) {
-            onCurrentUtterance(utteranceId) { operation ->
-                failSynthesis(operation, VoiceFailure("Speech playback failed. Try again."))
+            onCurrentSynthesis(utteranceId) { operation ->
+                finishSynthesis(operation, failure = VoiceFailure("Speech playback failed. Try again."))
             }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
-            onCurrentUtterance(utteranceId) { operation ->
-                failSynthesis(operation, VoiceFailure(ttsErrorMessage(errorCode)))
+            onCurrentSynthesis(utteranceId) { operation ->
+                finishSynthesis(operation, failure = VoiceFailure(ttsErrorMessage(errorCode)))
             }
         }
 
         override fun onStop(utteranceId: String?, interrupted: Boolean) {
-            onCurrentUtterance(utteranceId) { operation ->
-                failSynthesis(
+            onCurrentSynthesis(utteranceId) { operation ->
+                finishSynthesis(
                     operation,
-                    VoiceFailure("Speech playback was interrupted. Try again.")
+                    failure = VoiceFailure("Speech playback was interrupted. Try again."),
                 )
             }
         }
     }
 
-    private fun onCurrentUtterance(utteranceId: String?, block: (SpeakOperation) -> Unit) {
+    private fun onCurrentSynthesis(utteranceId: String?, block: (SynthesisOperation) -> Unit) {
         onMain {
-            activeSpeak
+            activeSynthesis
                 ?.takeIf {
                     it.utteranceId == utteranceId &&
-                        it.synthesisPending &&
                         !it.finished &&
                         it.continuation.isActive
                 }
@@ -87,25 +88,24 @@ class AndroidVoiceOutput(
         }
     }
 
-    private fun onSynthesisDone(operation: SpeakOperation) {
-        operation.synthesisPending = false
-        operation.playback.start(
-            onCompleted = {
-                if (activeSpeak === operation && !operation.finished) {
-                    finishSpeak(operation)
-                }
-            },
-            onFailed = { failure ->
-                if (activeSpeak === operation && !operation.finished) {
-                    finishSpeak(operation, failure)
-                }
-            },
-        )
-    }
-
-    private fun failSynthesis(operation: SpeakOperation, failure: VoiceFailure) {
-        operation.synthesisPending = false
-        finishSpeak(operation, failure)
+    private fun finishSynthesis(
+        operation: SynthesisOperation,
+        failure: VoiceFailure? = null,
+        cancelEngine: Boolean = false,
+        cancelContinuation: Boolean = false,
+    ) {
+        if (operation.finished) return
+        operation.finished = true
+        val wasPending = operation.pending
+        operation.pending = false
+        if (activeSynthesis === operation) activeSynthesis = null
+        if (cancelEngine && wasPending) stopEngineQuietly(operation.engine)
+        if (!operation.continuation.isActive) return
+        when {
+            cancelContinuation -> operation.continuation.cancel()
+            failure != null -> operation.continuation.resumeWithException(failure)
+            else -> operation.continuation.resume(Unit)
+        }
     }
 
     override suspend fun prepare(language: String, rate: Float) {
@@ -120,7 +120,7 @@ class AndroidVoiceOutput(
                 )
             }
 
-            activeSpeak?.let { finishSpeak(it, cancelSynthesis = true) }
+            speechQueue.stop()
             if (tts == null) ensureEngine()
             val engine = tts ?: throw VoiceFailure(
                 "Text-to-speech isn't available on this device. Install a speech engine in Settings and try again."
@@ -167,42 +167,39 @@ class AndroidVoiceOutput(
                 throw VoiceFailure("Speech output isn't ready yet. Try again.")
             }
             if (text.isBlank()) return@withContext
-            if (text.length > TextToSpeech.getMaxSpeechInputLength()) {
-                throw VoiceFailure("This message is too long to read aloud.")
+            try {
+                val maxChars = minOf(
+                    VoicePolicy.MAX_SPEECH_CHUNK_CHARS,
+                    TextToSpeech.getMaxSpeechInputLength(),
+                )
+                speechQueue.speak(speechChunks(text, maxChars))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw e as? VoiceFailure ?: VoiceFailure("Speech playback failed. Try again.")
             }
-
-            activeSpeak?.let { finishSpeak(it, cancelSynthesis = true) }
-            val engine = tts
-            if (!prepared || engine == null) {
-                throw VoiceFailure("Speech output isn't ready yet. Try again.")
-            }
-
-            awaitReply(engine, text)
         }
     }
 
     override fun stop() {
         onMain {
-            activeSpeak?.let { finishSpeak(it, cancelSynthesis = true) }
+            speechQueue.stop()
         }
     }
 
     override fun close() {
         onMain {
             val init = activeInit
-            val speak = activeSpeak
-            activeInit = null
-            activeSpeak = null
-            init?.finished = true
-            if (speak != null) {
-                speak.finished = true
-                speak.synthesisPending = false
-                speak.playback.release()
-            }
-
             val initEngine = init?.tts
-            init?.tts = null
             val engine = tts
+            activeInit = null
+            init?.finished = true
+            init?.tts = null
+            speechQueue.stop()
+            activeSynthesis?.let {
+                finishSynthesis(it, cancelEngine = true, cancelContinuation = true)
+            }
+            activeSynthesis = null
             tts = null
             prepared = false
 
@@ -212,9 +209,6 @@ class AndroidVoiceOutput(
 
             if (init != null && init.continuation.isActive) {
                 init.continuation.resumeWithException(VoiceFailure("Speech output was closed."))
-            }
-            if (speak != null && speak.continuation.isActive) {
-                speak.continuation.resume(Unit)
             }
         }
     }
@@ -335,88 +329,6 @@ class AndroidVoiceOutput(
         }
     }
 
-    private suspend fun awaitReply(engine: TextToSpeech, text: String) {
-        var operation: SpeakOperation? = null
-        val completed = withTimeoutOrNull(VoicePolicy.speakTimeoutMs(text.length)) {
-            suspendCancellableCoroutine<Unit> { continuation ->
-                val utteranceId = "voxsmith-tts-${utteranceCounter.incrementAndGet()}"
-                val checkRoute = beforePlayback
-                val playback = ReplyPlayback(
-                    attributes = communicationAttributes,
-                    beforePlayback = {
-                        if (!continuation.isActive) {
-                            throw CancellationException("Speech playback was canceled.")
-                        }
-                        checkRoute()
-                        if (!continuation.isActive) {
-                            throw CancellationException("Speech playback was canceled.")
-                        }
-                    },
-                )
-                val current = SpeakOperation(utteranceId, continuation, playback)
-                operation = current
-                activeSpeak = current
-                continuation.invokeOnCancellation {
-                    onMain { finishSpeak(current, cancelSynthesis = true) }
-                }
-                if (current.finished || !continuation.isActive) {
-                    finishSpeak(current, cancelSynthesis = true)
-                    return@suspendCancellableCoroutine
-                }
-
-                val sink = playback.openSink()
-                if (sink == null) {
-                    finishSpeak(
-                        current,
-                        VoiceFailure("Speech playback couldn't start. Try again."),
-                    )
-                    return@suspendCancellableCoroutine
-                }
-
-                val params = Bundle().apply {
-                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-                }
-                val result = try {
-                    current.synthesisPending = true
-                    engine.synthesizeToFile(text, params, sink, utteranceId)
-                } catch (_: Exception) {
-                    TextToSpeech.ERROR
-                }
-                if (result != TextToSpeech.SUCCESS) {
-                    finishSpeak(
-                        current,
-                        VoiceFailure("Speech playback couldn't start. Try again."),
-                        cancelSynthesis = true,
-                    )
-                }
-            }
-        }
-        if (completed == null) {
-            operation?.let { finishSpeak(it, cancelSynthesis = true) }
-            throw VoiceFailure("Speech playback timed out. Try again.")
-        }
-    }
-
-    private fun finishSpeak(
-        operation: SpeakOperation,
-        failure: VoiceFailure? = null,
-        cancelSynthesis: Boolean = false,
-    ) {
-        if (operation.finished) return
-        operation.finished = true
-        if (activeSpeak === operation) activeSpeak = null
-        val synthesisPending = operation.synthesisPending
-        operation.synthesisPending = false
-        if (cancelSynthesis && synthesisPending) stopEngineQuietly(tts)
-        operation.playback.release()
-        if (!operation.continuation.isActive) return
-        if (failure != null) {
-            operation.continuation.resumeWithException(failure)
-        } else {
-            operation.continuation.resume(Unit)
-        }
-    }
-
     private fun shutdownEngine() {
         val engine = tts
         tts = null
@@ -461,6 +373,136 @@ class AndroidVoiceOutput(
         }
     }
 
+    private inner class AndroidSpeechChunk(private val text: String) : SpeechChunk {
+        private val utteranceId = "voxsmith-tts-${utteranceCounter.incrementAndGet()}"
+        private var playback: ReplyPlayback? = null
+        private var synthesis: SynthesisOperation? = null
+        private var playContinuation: CancellableContinuation<Unit>? = null
+        private var synthesized = false
+        private var released = false
+
+        override suspend fun synthesize() {
+            if (released) throw CancellationException("Speech playback was canceled.")
+            if (!prepared) throw VoiceFailure("Speech output isn't ready yet. Try again.")
+            val engine = tts ?: throw VoiceFailure("Speech output isn't ready yet. Try again.")
+            val checkRoute = beforePlayback
+            val reply = ReplyPlayback(
+                attributes = communicationAttributes,
+                beforePlayback = {
+                    val continuation = playContinuation
+                    if (released || continuation == null || !continuation.isActive) {
+                        throw CancellationException("Speech playback was canceled.")
+                    }
+                    checkRoute()
+                    if (released || playContinuation !== continuation || !continuation.isActive) {
+                        throw CancellationException("Speech playback was canceled.")
+                    }
+                },
+            )
+            playback = reply
+            val sink = reply.openSink()
+            if (sink == null) {
+                reply.release()
+                playback = null
+                throw VoiceFailure("Speech playback couldn't start. Try again.")
+            }
+            try {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    if (released) {
+                        continuation.resumeWithException(
+                            CancellationException("Speech playback was canceled.")
+                        )
+                        return@suspendCancellableCoroutine
+                    }
+                    val operation = SynthesisOperation(utteranceId, engine, continuation)
+                    synthesis = operation
+                    activeSynthesis = operation
+                    continuation.invokeOnCancellation {
+                        onMain { finishSynthesis(operation, cancelEngine = true) }
+                    }
+                    if (released || operation.finished || !continuation.isActive) {
+                        finishSynthesis(
+                            operation,
+                            cancelEngine = true,
+                            cancelContinuation = true,
+                        )
+                        return@suspendCancellableCoroutine
+                    }
+                    val params = Bundle().apply {
+                        putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                    }
+                    val result = try {
+                        operation.pending = true
+                        engine.synthesizeToFile(text, params, sink, utteranceId)
+                    } catch (_: Exception) {
+                        TextToSpeech.ERROR
+                    }
+                    if (result != TextToSpeech.SUCCESS) {
+                        finishSynthesis(
+                            operation,
+                            failure = VoiceFailure("Speech playback couldn't start. Try again."),
+                            cancelEngine = true,
+                        )
+                    }
+                }
+                if (released) throw CancellationException("Speech playback was canceled.")
+                synthesized = true
+            } finally {
+                if (synthesis?.finished == true) synthesis = null
+            }
+        }
+
+        override suspend fun play() {
+            if (released) throw CancellationException("Speech playback was canceled.")
+            if (!synthesized) {
+                throw VoiceFailure("Speech playback couldn't start. Try again.")
+            }
+            val reply = playback
+                ?: throw VoiceFailure("Speech playback couldn't start. Try again.")
+            suspendCancellableCoroutine<Unit> { continuation ->
+                playContinuation = continuation
+                continuation.invokeOnCancellation {
+                    onMain {
+                        playback?.release()
+                        if (playContinuation === continuation) playContinuation = null
+                    }
+                }
+                if (!continuation.isActive) {
+                    continuation.cancel()
+                    return@suspendCancellableCoroutine
+                }
+                reply.start(
+                    onCompleted = {
+                        if (continuation.isActive) {
+                            if (playContinuation === continuation) playContinuation = null
+                            continuation.resume(Unit)
+                        }
+                    },
+                    onFailed = { failure ->
+                        if (continuation.isActive) {
+                            if (playContinuation === continuation) playContinuation = null
+                            continuation.resumeWithException(failure)
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun release() {
+            if (released) return
+            released = true
+            synthesis?.let {
+                finishSynthesis(it, cancelEngine = true, cancelContinuation = true)
+            }
+            synthesis = null
+            val continuation = playContinuation
+            playContinuation = null
+            if (continuation != null && continuation.isActive) continuation.cancel()
+            playback?.release()
+            playback = null
+        }
+    }
+
     private class InitOperation(
         val continuation: CancellableContinuation<Unit>,
     ) {
@@ -469,13 +511,13 @@ class AndroidVoiceOutput(
         var finished = false
     }
 
-    private class SpeakOperation(
+    private class SynthesisOperation(
         val utteranceId: String,
+        val engine: TextToSpeech,
         val continuation: CancellableContinuation<Unit>,
-        val playback: ReplyPlayback,
     ) {
         var finished = false
-        var synthesisPending = false
+        var pending = false
     }
 
     private companion object {

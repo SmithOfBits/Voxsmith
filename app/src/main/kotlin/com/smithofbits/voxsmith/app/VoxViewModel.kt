@@ -725,7 +725,7 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
         val scope = CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(parentJob))
         val created = try {
             Conversation(scope, client, voiceInput, voiceOutput, audio) { text ->
-                prepareSpeech(text)
+                withContext(Dispatchers.Default) { prepareSpeech(text) }
             }
         } catch (e: Exception) {
             scope.cancel()

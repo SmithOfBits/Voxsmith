@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,7 +31,7 @@ class Conversation(
     private val input: VoiceInput,
     private val output: VoiceOutput,
     private val audio: CallAudio,
-    private val prepareSpeech: (String) -> String,
+    private val prepareSpeech: suspend (String) -> String,
 ) {
     private val _state = MutableStateFlow(CallState())
     val state: StateFlow<CallState> = _state.asStateFlow()
@@ -288,6 +289,7 @@ class Conversation(
         val job = session.sessionScope.launch {
             val failure = try {
                 val speech = prepareSpeech(text)
+                currentCoroutineContext().ensureActive()
                 if (speech.isNotBlank()) output.speak(speech)
                 null
             } catch (e: CancellationException) {

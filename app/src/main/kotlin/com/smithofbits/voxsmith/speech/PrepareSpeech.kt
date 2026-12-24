@@ -1,8 +1,7 @@
 package com.smithofbits.voxsmith.speech
 
-private const val MAX_INPUT_CHARS = 32_768
-private const val MAX_SPEECH_CHARS = 1_200
 private const val MAX_INLINE_TERM = 40
+private const val MAX_NATURAL_RUN = 80
 private const val THINK_NAMES = "think|thinking|thought|reasoning|analysis"
 
 private val HIDDEN_THINK = Regex("""(?is)<($THINK_NAMES)(?:\s[^>]*)?>.*?(?:</\1\s*>|\z)""")
@@ -45,7 +44,7 @@ private val SHELL_COMMANDS = setOf(
 
 fun prepareSpeech(text: String): String {
     if (text.isEmpty()) return ""
-    var input = boundedInput(text)
+    var input = normalizeInput(text)
     if (input.isBlank()) return ""
     input = HIDDEN_THINK.replace(input, " ")
     input = HIDDEN_LEFTOVER.replace(input, " ")
@@ -79,11 +78,11 @@ fun prepareSpeech(text: String): String {
         }
         i++
     }
-    return if (spoken.isEmpty()) "" else limitSpeech(spoken.joinToString("\n"))
+    return spoken.joinToString("\n")
 }
 
-private fun boundedInput(text: String): String =
-    text.substring(0, minOf(text.length, MAX_INPUT_CHARS)).replace("\r\n", "\n").replace('\r', '\n')
+private fun normalizeInput(text: String): String =
+    text.replace("\r\n", "\n").replace('\r', '\n')
         .replace("\uFEFF", "").replace('\u2028', '\n').replace('\u2029', '\n')
         .filter { it == '\n' || it == '\t' || (it >= ' ' && it != '\u007F') }
 
@@ -236,17 +235,14 @@ private fun isStructuralTechnicalLine(t: String): Boolean {
 }
 
 private fun looksCodey(t: String): Boolean {
-    var run = 0
-    var maxRun = 0
     var hard = 0
     var nonSpace = 0
     for (c in t) {
-        if (c.isWhitespace()) run = 0 else {
-            run++; if (run > maxRun) maxRun = run; nonSpace++
+        if (!c.isWhitespace()) {
+            nonSpace++
             if (c in "[]()=<>|&$/\\*+^~") hard++
         }
     }
-    if (maxRun > 80) return true
     if (t.any { it == '{' || it == '}' } || listOf("=>", "::", ":=", "->", "&&", "||", "==", "!=").any { t.contains(it) }) return true
     if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("#!") || t.startsWith("#include")) return true
     if ((t.endsWith(";") && t.none { it in '\u0370'..'\u03FF' }) || t.endsWith("{") || t.endsWith("}")) return true
@@ -267,8 +263,72 @@ private fun sanitizeInline(text: String): String {
     s = stripUrls(s)
     s = stripSecrets(s)
     s = EMPHASIS.replace(s, "")
-    return EDGE_UNDERSCORE.replace(s, "")
+    s = EDGE_UNDERSCORE.replace(s, "")
+    return stripLongOpaqueRuns(s)
 }
+
+private fun stripLongOpaqueRuns(text: String): String {
+    var out: StringBuilder? = null
+    var i = 0
+    while (i < text.length) {
+        if (text[i].isWhitespace()) {
+            val builder = out
+            if (builder != null) builder.append(text[i])
+            i++
+            continue
+        }
+        var j = i + 1
+        while (j < text.length && !text[j].isWhitespace()) j++
+        val opaque = j - i > MAX_NATURAL_RUN && isOpaqueLongRun(text, i, j)
+        if (opaque) {
+            var builder = out
+            if (builder == null) {
+                builder = StringBuilder(text.length)
+                builder.append(text, 0, i)
+                out = builder
+            }
+            builder.append(' ')
+        } else {
+            val builder = out
+            if (builder != null) builder.append(text, i, j)
+        }
+        i = j
+    }
+    return out?.toString() ?: text
+}
+
+private fun isOpaqueLongRun(text: String, start: Int, end: Int): Boolean {
+    var from = start
+    var to = end
+    while (from < to && isOuterPunctuation(text[from])) from++
+    while (to > from && isOuterPunctuation(text[to - 1])) to--
+    if (from >= to) return true
+    val first = text[from]
+    val otherIndex = (from + 1 until to).firstOrNull { text[it] != first }
+    if (otherIndex == null) return first.code < 128
+    val second = text[otherIndex]
+    if ((from until to).all { text[it] == first || text[it] == second } &&
+        first.isLetterOrDigit() != second.isLetterOrDigit()
+    ) return true
+    var hex = true
+    var base64 = true
+    var flags = 0
+    for (i in from until to) {
+        val c = text[i]
+        if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F') hex = false
+        if (c !in 'A'..'Z' && c !in 'a'..'z' && c !in '0'..'9' && c != '+' && c != '/' && c != '=') base64 = false
+        if (c in '0'..'9') flags = flags or 1
+        if (c in 'A'..'Z') flags = flags or 2
+        if (c in 'a'..'z') flags = flags or 4
+        if (c == '+' || c == '/' || c == '=') flags = flags or 8
+        if (c in "{}[]()<>|=_\\/;+*&$`") return true
+    }
+    return (hex && (flags and 1) != 0) ||
+        (base64 && ((flags and 8) != 0 || ((flags and 1) != 0 && (flags and 2) != 0 && (flags and 4) != 0)))
+}
+
+private fun isOuterPunctuation(c: Char): Boolean =
+    c in ".,!?;:\u037E\u0387\u2026\"'“”‘’«»()[]{}–—"
 
 private fun stripCodeSpans(text: String): String {
     val out = StringBuilder(text.length)
@@ -360,42 +420,4 @@ private fun normalizeSpacing(text: String): String {
         space = false
     }
     return out.toString().trim()
-}
-
-private fun limitSpeech(text: String): String {
-    val t = text.trim()
-    if (t.length <= MAX_SPEECH_CHARS) return t
-    val sentenceEnd = lastSentenceEnd(t, MAX_SPEECH_CHARS)
-    if (sentenceEnd > 0) return t.substring(0, sentenceEnd).trimEnd()
-    val budget = MAX_SPEECH_CHARS - 1
-    val limit = minOf(budget, t.length)
-    val head = t.substring(0, limit)
-    var cut = head.lastIndexOf('\n')
-    if (cut <= 0) cut = head.indexOfLast { it in ",;:\u2014\u2013" }
-    if (cut <= 0) cut = head.indexOfLast { it.isWhitespace() }
-    if (cut <= 0) cut = limit
-    var base = t.substring(0, cut).trimEnd().trimEnd(',', ';', ':', '-', '\u2014', '\u2013')
-    if (base.isEmpty()) return ""
-    if (base.last() in ".!?\u2026") return base
-    if (base.length > budget) {
-        var end = minOf(budget, base.length)
-        if (base[end - 1] in '\uD800'..'\uDBFF') end--
-        base = base.substring(0, end).trimEnd()
-    }
-    return base + "\u2026"
-}
-
-private fun lastSentenceEnd(t: String, limit: Int): Int {
-    for (i in minOf(limit, t.length) - 1 downTo 0) {
-        val c = t[i]
-        if (c != '.' && c != '!' && c != '?' && c != '\u2026' &&
-            !(c == ';' && i > 0 && t[i - 1] in '\u0370'..'\u03FF')
-        ) {
-            continue
-        }
-        var end = i + 1
-        while (end < t.length && end < limit && t[end] in "\"')]}") end++
-        if (end >= t.length || t[end].isWhitespace()) return end
-    }
-    return -1
 }
