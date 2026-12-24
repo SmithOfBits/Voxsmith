@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.testing.Test
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -32,6 +34,16 @@ android {
     }
 }
 
+val voxsmithIntegrationOptIn = providers.environmentVariable("VOXSMITH_INTEGRATION").orElse("")
+
+tasks.withType<Test>().configureEach {
+    val integrationEnabled = voxsmithIntegrationOptIn.get() == "1"
+    inputs.property("VOXSMITH_INTEGRATION", voxsmithIntegrationOptIn.get())
+    if (integrationEnabled) {
+        outputs.upToDateWhen { false }
+    }
+}
+
 dependencies {
     // Latest stable BOM compatible with compileSdk 37.0.
     val composeBom = platform("androidx.compose:compose-bom:2026.09.00")
@@ -45,14 +57,11 @@ dependencies {
 
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
-    debugImplementation("androidx.compose.ui:ui-tooling")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
-    implementation("com.squareup.okhttp3:okhttp-sse:5.5.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")

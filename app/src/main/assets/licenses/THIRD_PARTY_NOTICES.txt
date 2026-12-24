@@ -1,0 +1,19 @@
+Third-party software notices
+============================
+
+Voxsmith includes or links against the following third-party software, each
+licensed under the Apache License, Version 2.0. The full license text is
+provided offline in APACHE-2.0.txt in this directory.
+
+- AndroidX libraries (including Jetpack Compose, Activity, Lifecycle, and Test)
+  Copyright The Android Open Source Project. Licensed under the Apache License,
+  Version 2.0.
+- Kotlin standard library, kotlinx.coroutines, and kotlinx.serialization
+  Copyright JetBrains s.r.o. and contributors. Licensed under the Apache
+  License, Version 2.0.
+- OkHttp and Okio
+  Copyright Square, Inc. Licensed under the Apache License, Version 2.0.
+- Guava ListenableFuture
+  Copyright The Guava Authors. Licensed under the Apache License, Version 2.0.
+- JSpecify
+  Copyright JSpecify Authors. Licensed under the Apache License, Version 2.0.
