@@ -1,5 +1,6 @@
 package com.smithofbits.voxsmith.voice
 
+import android.app.Instrumentation
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -79,6 +80,89 @@ class AndroidCallAudioInstrumentedTest {
             scenario.close()
         }
     }
+
+    @Test
+    fun beforePlaybackReacquiresIdleCallModeAndSpeakerAfterInactivity() {
+        assumeTrue("API 37 emulator only", Build.VERSION.SDK_INT == 37 && isEmulator())
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val context = inst.targetContext
+        val manager = context.getSystemService(AudioManager::class.java)
+        val speaker = availableDevice(manager, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        assertNotNull("No built-in speaker route", speaker)
+        val speakerId = requireNotNull(speaker).id
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        var audio: AndroidCallAudio? = null
+        try {
+            scenario.onActivity { }
+            lateinit var callAudio: AndroidCallAudio
+            inst.runOnMainSync { callAudio = AndroidCallAudio(context) }
+            audio = callAudio
+            inst.waitForIdleSync()
+            assertNotNull("Speaker route should be listed", callAudio.routes.value.firstOrNull { it.id == speakerId })
+            var lost = false
+            inst.runOnMainSync { callAudio.acquire { lost = true } }
+            inst.waitForIdleSync()
+            assertEquals(AudioManager.MODE_IN_COMMUNICATION, manager.mode)
+            assertFalse("Focus should not be lost", lost)
+
+            selectRoute(inst, callAudio, manager, speakerId)
+            assertTrue("Platform should return to idle mode", waitUntil(inst, 12_000) { manager.mode == AudioManager.MODE_NORMAL })
+            inst.waitForIdleSync()
+            assertEquals("Speaker preference should survive inactivity", speakerId, callAudio.selected.value)
+
+            inst.runOnMainSync { callAudio.beforePlayback() }
+            inst.waitForIdleSync()
+            assertTrue("beforePlayback should restore call mode and speaker", waitUntil(inst, 3_000) {
+                manager.mode == AudioManager.MODE_IN_COMMUNICATION &&
+                    manager.communicationDevice?.id == speakerId
+            })
+            assertEquals("beforePlayback should retain speaker preference", speakerId, callAudio.selected.value)
+
+            availableDevice(manager, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)?.id
+                ?.takeIf { it != speakerId }
+                ?.let { earpieceId ->
+                    selectRoute(inst, callAudio, manager, earpieceId)
+                    selectRoute(inst, callAudio, manager, speakerId)
+                }
+            selectRoute(inst, callAudio, manager, null)
+            inst.runOnMainSync { callAudio.release() }
+            audio = null
+            inst.waitForIdleSync()
+            assertNull("Release should clear preference", callAudio.selected.value)
+            assertEquals("Release should restore idle mode", AudioManager.MODE_NORMAL, manager.mode)
+            assertFalse("No focus-loss callback after release", lost)
+        } finally {
+            audio?.let { active -> inst.runOnMainSync { runCatching { active.release() } } }
+            inst.waitForIdleSync()
+            scenario.close()
+        }
+    }
+
+    private fun availableDevice(manager: AudioManager, type: Int): AudioDeviceInfo? =
+        manager.getAvailableCommunicationDevices().firstOrNull { it.type == type }
+
+    private fun selectRoute(inst: Instrumentation, callAudio: AndroidCallAudio, manager: AudioManager, id: Int?) {
+        var accepted = false
+        inst.runOnMainSync { accepted = callAudio.select(id) }
+        inst.waitForIdleSync()
+        assertTrue("Route $id selection should succeed", accepted)
+        assertEquals(id, callAudio.selected.value)
+        if (id != null) assertTrue(
+            "Route $id should become active",
+            waitUntil(inst, 3_000) { manager.communicationDevice?.id == id }
+        )
+    }
+
+    private fun waitUntil(inst: Instrumentation, timeoutMs: Long, condition: () -> Boolean): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        do {
+            inst.waitForIdleSync()
+            if (condition()) return true
+            if (SystemClock.uptimeMillis() >= deadline) return false
+            Thread.sleep(25)
+        } while (true)
+    }
+
     private fun isEmulator(): Boolean =
         Build.HARDWARE.contains("ranchu") || Build.HARDWARE.contains("goldfish") ||
             Build.FINGERPRINT.contains("generic", true) || Build.FINGERPRINT.contains("emulator", true) ||

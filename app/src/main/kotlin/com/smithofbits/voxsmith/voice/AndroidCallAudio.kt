@@ -34,6 +34,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
     private val _selected = MutableStateFlow<Int?>(null)
     override val selected: StateFlow<Int?> = _selected.asStateFlow()
 
+    private var selectedExternal = false
+    private var defaultRouteResetPending = false
     private var nextAcquisitionId = 0L
     private var activeAcquisitionId = 0L
     private var acquired = false
@@ -53,6 +55,108 @@ class AndroidCallAudio(context: Context) : CallAudio {
     init {
         refreshRoutes()
     }
+
+    internal fun beforePlayback(): Unit {
+        val manager = audioManager
+        val acquisitionId = activeAcquisitionId
+        if (manager == null || acquisitionId == 0L || focusRequest == null || !isCurrent(acquisitionId)) {
+            throw VoiceFailure("Call audio is no longer active. Start the call again.")
+        }
+        val mode = runCatching { manager.mode }.getOrElse {
+            throw VoiceFailure("Call audio couldn't check the call audio mode. Try again.")
+        }
+        val frameworkIdle = when {
+            mode == AudioManager.MODE_IN_COMMUNICATION -> false
+            mode == AudioManager.MODE_NORMAL -> true
+            isTelephonyOrCallMode(mode) ->
+                throw VoiceFailure("Call audio is unavailable during a phone call. End it and try again.")
+            else -> throw VoiceFailure("Call audio mode was changed by the system. Try again.")
+        }
+        if (frameworkIdle) {
+            val restored = runCatching {
+                manager.mode = AudioManager.MODE_IN_COMMUNICATION
+                manager.mode
+            }.getOrNull()
+            modeOwned = true
+            if (restored != AudioManager.MODE_IN_COMMUNICATION) {
+                val message = if (isTelephonyOrCallMode(restored ?: -1)) {
+                    "Call audio is unavailable during a phone call. End it and try again."
+                } else {
+                    "Call audio couldn't restore the call audio mode. Try again."
+                }
+                throw VoiceFailure(message)
+            }
+        }
+        if (defaultRouteResetPending) {
+            if (_selected.value == null && !clearRouteDevice(manager)) {
+                throw VoiceFailure("Call audio couldn't reset to the default route. Try again.")
+            }
+            defaultRouteResetPending = false
+        }
+        val actual = currentRouteDevice(manager)
+        val preference = currentPreference()
+        val activeExternal = activeExternalDeviceId
+        val needsAvailability = needsPlaybackAvailability(
+            preference, actual, activeExternal, frameworkIdle
+        )
+        val availableDevices = if (needsAvailability) {
+            availableCommunicationDevices(manager)
+        } else {
+            null
+        }
+        val decision = CallAudioRoutePolicy.playbackRoute(
+            preference = preference,
+            actual = actual,
+            activeExternalId = activeExternal,
+            frameworkIdle = frameworkIdle,
+            available = availableDevices?.map { it.toAudioRoute() },
+        )
+        when (decision) {
+            RouteAction.Ready -> trackActualExternal(actual)
+            is RouteAction.Select -> {
+                val target = availableDevices?.firstOrNull { it.id == decision.route.id }
+                    ?: throw VoiceFailure(
+                        "The selected audio route isn't available. Choose another route and try again."
+                    )
+                val accepted = runCatching { manager.setCommunicationDevice(target) }.getOrDefault(false)
+                val applied = if (accepted) currentRouteDevice(manager) else null
+                if (!accepted || applied?.id != target.id) {
+                    throw VoiceFailure("Call audio couldn't switch to the selected audio route. Try again.")
+                }
+                selectedExternal = decision.route.kind == AudioRouteKind.EXTERNAL
+                trackActualExternal(applied)
+            }
+            RouteAction.ClearBuiltIn -> {
+                _selected.value = null
+                selectedExternal = false
+                val cleared = clearRouteDevice(manager)
+                defaultRouteResetPending = !cleared
+                if (!cleared) {
+                    throw VoiceFailure("Call audio couldn't reset to the default route. Try again.")
+                }
+                trackActualExternal(actual)
+            }
+            RouteAction.FailExternalLost -> {
+                throw VoiceFailure("The active audio device was lost. Start the call again.")
+            }
+            RouteAction.FailUnavailable -> {
+                throw VoiceFailure(
+                    "The selected audio route isn't available. Choose another route and try again."
+                )
+            }
+        }
+    }
+
+    private fun needsPlaybackAvailability(
+        preference: AudioRoute?,
+        actual: AudioRoute?,
+        activeExternalId: Int?,
+        frameworkIdle: Boolean,
+    ): Boolean =
+        (preference != null && actual?.id != preference.id) ||
+            (activeExternalId != null && actual?.id != activeExternalId &&
+                (actual?.kind == AudioRouteKind.EXTERNAL ||
+                    (frameworkIdle && preference?.kind == AudioRouteKind.EXTERNAL)))
 
     override fun acquire(onLost: () -> Unit) {
         if (acquired) releaseInternal()
@@ -97,12 +201,13 @@ class AndroidCallAudio(context: Context) : CallAudio {
             modeOwned = true
             acquired = true
             _selected.value = null
+            selectedExternal = false
+            defaultRouteResetPending = false
             activeExternalDeviceId = null
 
             val callback = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                    if (!isCurrent(acquisitionId)) return
-                    refreshRoutes()
+                    if (isCurrent(acquisitionId)) refreshRoutes()
                 }
 
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
@@ -112,8 +217,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
             deviceCallback = callback
             manager.registerAudioDeviceCallback(callback, mainHandler)
 
-            val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
-                handleCommunicationDeviceChanged(acquisitionId, device)
+            val listener = AudioManager.OnCommunicationDeviceChangedListener {
+                handleCommunicationDeviceChanged(acquisitionId)
             }
             communicationDeviceListener = listener
             manager.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
@@ -137,23 +242,25 @@ class AndroidCallAudio(context: Context) : CallAudio {
         if (!acquired || lossHandled) return false
 
         val previousSelected = _selected.value
+        val previousSelectedExternal = selectedExternal
         val previousExternal = activeExternalDeviceId
 
         if (id == null) {
             _selected.value = null
-            try {
-                manager.clearCommunicationDevice()
-            } catch (e: Exception) {
+            selectedExternal = false
+            if (!clearRouteDevice(manager)) {
                 _selected.value = previousSelected
+                selectedExternal = previousSelectedExternal
                 activeExternalDeviceId = previousExternal
                 return false
             }
+            defaultRouteResetPending = false
             // Returning to the default route can still leave an external route active;
             // keep tracking it so a later disconnect still triggers onLost.
-            val current = currentCommunicationDevice(manager)
+            val current = currentRouteDevice(manager)
             activeExternalDeviceId = when {
                 current != null ->
-                    current.id.takeIf { isExternalDeviceType(current.type) }
+                    current.id.takeIf { current.kind == AudioRouteKind.EXTERNAL }
                 previousExternal != null &&
                     isCommunicationDeviceAvailable(manager, previousExternal) -> previousExternal
                 else -> null
@@ -166,20 +273,23 @@ class AndroidCallAudio(context: Context) : CallAudio {
             manager.getAvailableCommunicationDevices().firstOrNull { it.id == id }
         } catch (e: Exception) {
             null
-        } ?: return false
-
-        _selected.value = id
-        activeExternalDeviceId = if (isExternalDeviceType(device.type)) id else null
-        val accepted = try {
-            manager.setCommunicationDevice(device)
-        } catch (e: Exception) {
-            false
         }
+        if (device == null) {
+            return false
+        }
+
+        val selectedIsExternal = isExternalDeviceType(device.type)
+        _selected.value = id
+        selectedExternal = selectedIsExternal
+        activeExternalDeviceId = if (selectedIsExternal) previousExternal else null
+        val accepted = runCatching { manager.setCommunicationDevice(device) }.getOrDefault(false)
         if (!accepted) {
             _selected.value = previousSelected
+            selectedExternal = previousSelectedExternal
             activeExternalDeviceId = previousExternal
             return false
         }
+        defaultRouteResetPending = false
         return true
     }
 
@@ -195,6 +305,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
         lossHandled = true
         if (!hadResources) {
             _selected.value = null
+            selectedExternal = false
+            defaultRouteResetPending = false
             activeExternalDeviceId = null
             return
         }
@@ -225,51 +337,43 @@ class AndroidCallAudio(context: Context) : CallAudio {
         if (!isCurrent(acquisitionId)) return
         val removed = removedDevices?.toList().orEmpty()
         val activeExternal = activeExternalDeviceId
+        val activeRemoved = activeExternal != null && removed.any { it.id == activeExternal }
         val selectedId = _selected.value
         val lostExternal =
-            (activeExternal != null && removed.any { it.id == activeExternal }) ||
-                (selectedId != null && removed.any {
-                    it.id == selectedId && isExternalDeviceType(it.type)
-                })
+            (activeRemoved && (selectedId == null || selectedId == activeExternal)) ||
+                (selectedId != null && selectedExternal && removed.any { it.id == selectedId })
         if (lostExternal) {
             handleLoss(acquisitionId)
             return
         }
-        if (selectedId != null && removed.any { it.id == selectedId }) {
-            _selected.value = null
-        }
+        if (activeRemoved) activeExternalDeviceId = null
         refreshRoutes()
     }
 
-    private fun handleCommunicationDeviceChanged(
-        acquisitionId: Long,
-        device: AudioDeviceInfo?,
-    ) {
+    private fun handleCommunicationDeviceChanged(acquisitionId: Long) {
         if (!isCurrent(acquisitionId)) return
-        val manager = audioManager
-        val previousExternal = activeExternalDeviceId
-        val newExternal = if (device != null && isExternalDeviceType(device.type)) {
-            device.id
-        } else {
-            null
+        val manager = audioManager ?: return
+        val devices = availableCommunicationDevices(manager)
+        val actual = currentRouteDevice(manager)
+        val frameworkIdle = try {
+            manager.mode == AudioManager.MODE_NORMAL
+        } catch (_: Exception) {
+            false
         }
-        if (previousExternal != null && newExternal != previousExternal) {
-            val previousStillAvailable = manager != null && isCommunicationDeviceAvailable(
-                manager,
-                previousExternal
-            )
-            if (newExternal == null || !previousStillAvailable) {
-                activeExternalDeviceId = newExternal
-                handleLoss(acquisitionId)
-                return
-            }
+        val decision = CallAudioRoutePolicy.externalRoute(
+            preference = currentPreference(),
+            previousExternalId = activeExternalDeviceId,
+            actual = actual,
+            frameworkIdle = frameworkIdle,
+            available = devices?.map { it.toAudioRoute() },
+        )
+        val newActiveExternal = actual?.takeIf { it.kind == AudioRouteKind.EXTERNAL }?.id
+        activeExternalDeviceId = newActiveExternal
+        if (decision == RouteAction.FailExternalLost) {
+            handleLoss(acquisitionId)
+            return
         }
-        refreshRoutes()
-        val selectedId = _selected.value
-        if (selectedId != null && device?.id != selectedId) {
-            _selected.value = null
-        }
-        activeExternalDeviceId = newExternal
+        if (devices != null) applyRoutes(devices)
     }
 
     private fun restoreResources(clearDevice: Boolean) {
@@ -294,16 +398,16 @@ class AndroidCallAudio(context: Context) : CallAudio {
         }
 
         if (manager != null && clearDevice) {
-            runCatching { manager.clearCommunicationDevice() }
+            clearRouteDevice(manager)
         }
 
         if (modeOwned) {
             modeOwned = false
             if (manager != null) {
+                // Release the owned mode request even if the platform already dropped the
+                // global mode to MODE_NORMAL; otherwise an inactive entry can remain.
                 try {
-                    if (manager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                        manager.mode = AudioManager.MODE_NORMAL
-                    }
+                    manager.mode = AudioManager.MODE_NORMAL
                 } catch (_: Exception) {
                 }
             }
@@ -313,6 +417,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
         acquired = false
         activeExternalDeviceId = null
         _selected.value = null
+        selectedExternal = false
+        defaultRouteResetPending = false
         onLostCallback = null
     }
 
@@ -331,16 +437,40 @@ class AndroidCallAudio(context: Context) : CallAudio {
         null
     }
 
-    private fun currentExternalDeviceId(manager: AudioManager): Int? =
-        currentCommunicationDevice(manager)
-            ?.takeIf { isExternalDeviceType(it.type) }
-            ?.id
-
-    private fun isCommunicationDeviceAvailable(manager: AudioManager, id: Int): Boolean = try {
-        manager.getAvailableCommunicationDevices().any { it.id == id }
-    } catch (e: Exception) {
-        false
+    private fun currentRouteDevice(manager: AudioManager?): AudioRoute? {
+        if (manager == null) return null
+        return currentCommunicationDevice(manager)?.toAudioRoute()
     }
+
+    private fun AudioDeviceInfo.toAudioRoute(): AudioRoute =
+        AudioRoute(id, if (isExternalDeviceType(type)) AudioRouteKind.EXTERNAL else AudioRouteKind.BUILT_IN)
+
+    private fun currentPreference(): AudioRoute? {
+        val id = _selected.value ?: return null
+        return AudioRoute(
+            id = id,
+            kind = if (selectedExternal) AudioRouteKind.EXTERNAL else AudioRouteKind.BUILT_IN,
+        )
+    }
+
+    private fun trackActualExternal(actual: AudioRoute?) {
+        activeExternalDeviceId = actual?.takeIf { it.kind == AudioRouteKind.EXTERNAL }?.id
+    }
+
+    private fun availableCommunicationDevices(manager: AudioManager): List<AudioDeviceInfo>? = try {
+        manager.getAvailableCommunicationDevices()
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun clearRouteDevice(manager: AudioManager): Boolean =
+        runCatching { manager.clearCommunicationDevice() }.isSuccess
+
+    private fun currentExternalDeviceId(manager: AudioManager): Int? =
+        currentRouteDevice(manager)?.takeIf { it.kind == AudioRouteKind.EXTERNAL }?.id
+
+    private fun isCommunicationDeviceAvailable(manager: AudioManager, id: Int): Boolean =
+        availableCommunicationDevices(manager)?.any { it.id == id } ?: false
 
     private fun isCurrent(acquisitionId: Long): Boolean =
         acquired && !lossHandled && activeAcquisitionId == acquisitionId
@@ -351,12 +481,11 @@ class AndroidCallAudio(context: Context) : CallAudio {
             _routes.value = emptyList()
             return
         }
-        val devices = try {
-            manager.getAvailableCommunicationDevices()
-        } catch (e: Exception) {
-            emptyList()
-        }
+        val devices = availableCommunicationDevices(manager) ?: return
+        applyRoutes(devices)
+    }
 
+    private fun applyRoutes(devices: List<AudioDeviceInfo>) {
         val unique = LinkedHashMap<Int, AudioDeviceInfo>()
         for (device in devices) {
             if (!unique.containsKey(device.id)) {
@@ -381,9 +510,22 @@ class AndroidCallAudio(context: Context) : CallAudio {
         }
         _routes.value = routes
 
-        val selectedId = _selected.value
-        if (selectedId != null && routes.none { it.id == selectedId }) {
-            _selected.value = null
+        when (CallAudioRoutePolicy.selectionRoute(
+            currentPreference(),
+            devices.map { it.toAudioRoute() },
+        )) {
+            RouteAction.ClearBuiltIn -> {
+                _selected.value = null
+                selectedExternal = false
+                defaultRouteResetPending = true
+            }
+            RouteAction.FailExternalLost -> {
+                if (isCurrent(activeAcquisitionId)) {
+                    handleLoss(activeAcquisitionId)
+                    return
+                }
+            }
+            else -> Unit
         }
     }
 
