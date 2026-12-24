@@ -113,6 +113,26 @@ fun CallScreen(
     val request = call.request
     val showRequest = active && request != null && !ending
     var requestTopPx by remember { mutableIntStateOf(0) }
+    val lastLine = call.transcript.lastOrNull()
+
+    // Concise top-bar status; "Reply needed" takes priority over the underlying phase.
+    val topBarStatus = when {
+        !active -> "CALL"
+        request != null -> "Reply needed"
+        call.muted -> "Muted"
+        else -> when (call.phase) {
+            Phase.Ready -> "In call"
+            Phase.Connecting -> "Connecting…"
+            Phase.Listening -> "Listening"
+            Phase.Transcribing -> "Transcribing…"
+            Phase.Waiting -> "Waiting"
+            Phase.Speaking -> "Speaking"
+            Phase.Muted -> "Muted"
+            Phase.Reconnecting -> "Reconnecting…"
+            Phase.Error -> "Call error"
+            Phase.Ending -> "Ending…"
+        }
+    }
 
     BackHandler(onBack = onBack)
 
@@ -126,9 +146,9 @@ fun CallScreen(
         }
     }
 
-    // Follow the newest line, but never yank the page while a request is waiting above.
-    LaunchedEffect(call.transcript.size, request?.id, active, ending) {
-        if (active && request == null && call.transcript.isNotEmpty()) {
+    // Follow the newest line, including after the transcript hits its 100-line bound (size stops changing).
+    LaunchedEffect(call.transcript.size, lastLine, request?.id, active, ending) {
+        if (active && request == null && lastLine != null) {
             withFrameNanos { }
             withFrameNanos { }
             scrollState.animateScrollTo(scrollState.maxValue)
@@ -171,11 +191,20 @@ fun CallScreen(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "CALL",
-                    style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.6.sp),
-                    color = cs.onSurfaceVariant,
+                    text = topBarStatus,
+                    style = if (active) {
+                        MaterialTheme.typography.labelMedium
+                    } else {
+                        MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.6.sp)
+                    },
+                    color = if (active) cs.onSurface else cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
                 VoxMark(size = 26.dp)
                 Spacer(Modifier.width(12.dp))
             }
@@ -251,7 +280,7 @@ fun CallScreen(
                     }
 
                     active -> {
-                        if (showRequest && request != null) {
+                        if (showRequest) {
                             Spacer(Modifier.height(14.dp))
                             RequestPanel(
                                 request = request,
@@ -446,7 +475,6 @@ private fun CallStatusCard(call: CallState, host: String) {
                     text = spec.title,
                     style = MaterialTheme.typography.titleMedium,
                     color = cs.onSurface,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(spec.subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)

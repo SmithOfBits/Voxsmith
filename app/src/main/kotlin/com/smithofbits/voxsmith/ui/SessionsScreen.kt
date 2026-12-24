@@ -204,7 +204,7 @@ fun SessionsScreen(
                 }
             }
 
-            if (selectedMissing && selected != null) {
+            if (selectedMissing) {
                 item(key = "pinned") {
                     SelectedSessionStrip(
                         session = selected,
