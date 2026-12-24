@@ -25,11 +25,13 @@ This guide describes how to verify Voxsmith. Record device, Android version, ins
 
 ### Instrumentation tests
 
+Disconnect personal devices before running `connectedDebugAndroidTest`.
+
 ```sh
 ./gradlew connectedDebugAndroidTest
 ```
 
-Run this against a connected API 37 emulator/device. Use a disposable emulator: instrumentation can uninstall the app and clear app data. Enter synthetic data only; `adb` logs shell input, so keep secrets out of adb and logcat. A disposable AOSP image without speech recognition or TTS services exercises the missing-engine fail-closed checks; those checks skip when matching services exist. Instrumentation covers app-private encrypted config storage and Android Keystore AES-GCM behavior using isolated directories and aliases, plus missing-engine failure paths. Additional instrumentation exercises UI session selection and CallScreen synthetic control states. An API 37 emulator-only instrumentation check exercises real `AudioManager` acquire/route-select/release/reacquire without playing audio or recording (it is skipped elsewhere). AOSP emulator images lack real speech services, telephony, Bluetooth/car audio, and realistic route/lock behavior; use physical devices for voice and call field checks. Record each instrumentation result on your setup.
+Run this against a connected API 37 emulator/device. Use a disposable emulator: instrumentation can uninstall the app and clear app data. Enter synthetic data only; `adb` logs shell input, so keep secrets out of adb and logcat. A disposable AOSP image without speech recognition or TTS services exercises the missing-engine fail-closed checks; those checks skip when matching services exist. Instrumentation covers app-private encrypted config storage and Android Keystore AES-GCM behavior using isolated directories and aliases, plus missing-engine failure paths. Additional instrumentation exercises UI session selection and CallScreen synthetic control states. An API 37 emulator-only instrumentation check exercises real `AudioManager` acquire/route-select/release/reacquire without playing audio or recording (it is skipped elsewhere). Additional API 37 emulator-only checks (skipped elsewhere) exercise actual idle mode after inactivity and recovery before playback, plus real `MediaPlayer` playback of an in-memory silent nine-second WAV across six seconds; they also cover cancellation, route rejection, invalid sink sizes, and file-descriptor cleanup. The silent WAV test does not establish audibility. AOSP emulator images lack real speech services, telephony, Bluetooth/car audio, and realistic route/lock behavior; use physical devices for voice and call field checks. Record each instrumentation result on your setup.
 
 ### Opt-in isolated OpenCode integration
 
@@ -49,6 +51,15 @@ Prioritize a physical Android 13–17 phone: run English (`en-US`/`en-GB`) and G
 - Exercise wired headset, earpiece, speaker, Bluetooth headset, and car mic (where available): route selection, capture/playback after switching, and device add/remove. Android `SpeechRecognizer`/`TextToSpeech` are device/OEM services, so verify offline behavior and quality on the target device.
 - Test an incoming phone call during listening and during playback, and test route loss/focus loss. Verify speech stops safely, a clear error/failure is shown, call audio resources are released, and a new call can start afterward.
 - Test screen lock, Home, and backgrounding (`onStop`) during listening and speaking: capture and playback stop, late updates are dropped, and route/focus/call mode are released. Reopen the app and start a new call.
+
+**Android 17 communication-route regression checklist (physical device):**
+
+- Play a reply longer than 15 s and switch to **Speaker** mid-reply; verify audible speaker output through completion.
+- Complete five consecutive replies, including one after a wait longer than 6 s; verify each reply is audible and routed correctly.
+- Switch to **Phone** (earpiece) and back to **Speaker** during a call; verify audible behavior follows each selection through replies.
+- Exercise **Mute** and **Unmute**; verify capture stops/resumes and replies remain audible.
+- Interrupt playback manually with **Stop speaking**; verify immediate silence, the call stays active, and the next reply is audible.
+- Tap **End** and separately background (`onStop`); verify playback and capture stop, release clears the app's route request even if the communication mode was inactive, releases focus/routing/call mode, and a new call acquires and plays audibly again.
 
 ### 2. Speech pacing, cleanup, and data handling
 
