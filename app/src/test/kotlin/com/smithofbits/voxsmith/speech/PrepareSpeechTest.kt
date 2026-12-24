@@ -1,0 +1,221 @@
+package com.smithofbits.voxsmith.speech
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PrepareSpeechTest {
+
+    @Test
+    fun retainsEnglishGreekHeadingsListsLinksAndShortTerms() {
+        assertEquals("Hello, world!", prepareSpeech("Hello, world!"))
+        assertEquals("Γεια σου κόσμε. Τι κάνεις;", prepareSpeech("Γεια σου κόσμε. Τι κάνεις;"))
+
+        val result = prepareSpeech(
+            "# Summary\n\n" +
+                "- First item\n" +
+                "- Second item\n\n" +
+                "Δείτε [την τεκμηρίωση](https://example.gr/docs)."
+        )
+        assertTrue(result.contains("Summary"))
+        assertTrue(result.contains("First item"))
+        assertTrue(result.contains("Second item"))
+        assertTrue(result.contains("Δείτε την τεκμηρίωση."))
+        assertFalse(result.contains("#"))
+        assertFalse(result.contains("- "))
+        assertFalse(result.contains("https://"))
+        assertFalse(result.contains("]("))
+
+        val terms = prepareSpeech("Use `prepareSpeech`, `snake_case`, and `HTTP 404`.")
+        assertTrue(terms.contains("prepareSpeech"))
+        assertTrue(terms.contains("snake_case"))
+        assertTrue(terms.contains("HTTP 404"))
+        assertFalse(terms.contains("`"))
+    }
+
+    @Test
+    fun dropsLongAndCodeyInlineSpansButKeepsSurroundingProse() {
+        val result = prepareSpeech(
+            "Avoid `aVeryLongIdentifierNameThatExceedsFortyCharacters` and `foo(x) = { y }`."
+        )
+        assertFalse(result.contains("aVeryLongIdentifierNameThatExceedsFortyCharacters"))
+        assertFalse(result.contains("foo(x)"))
+        assertFalse(result.contains("`"))
+        assertFalse(result.contains("{"))
+
+        assertEquals(
+            "I updated and all tests passed.",
+            prepareSpeech("I updated `runTests()` and all tests passed."),
+        )
+        val longUrl = "https://example.com/" + "a".repeat(3_000)
+        assertEquals(
+            "Read the guide now.",
+            prepareSpeech("Read [the guide]($longUrl) now."),
+        )
+    }
+
+    @Test
+    fun handlesRepeatedSegmentsAndLongUnbrokenInputSafely() {
+        assertEquals("", prepareSpeech("a.".repeat(16_000)))
+        assertEquals("", prepareSpeech("a".repeat(32_000)))
+        val longWords = prepareSpeech("word ".repeat(8_000))
+        assertTrue(longWords.length <= 1_200)
+    }
+
+    @Test
+    fun dropsFencedCodeIncludingUnterminatedFences() {
+        val closed = prepareSpeech("Before\n```kotlin\nval secret = 1\n```\nAfter")
+        assertTrue(closed.contains("Before"))
+        assertTrue(closed.contains("After"))
+        assertFalse(closed.contains("secret"))
+        assertFalse(closed.contains("```"))
+
+        val unterminated = prepareSpeech("Before\n~~~json\n{\"secret\":\"value\"}")
+        assertTrue(unterminated.contains("Before"))
+        assertFalse(unterminated.contains("secret"))
+        assertFalse(unterminated.contains("value"))
+        assertFalse(unterminated.contains("~~~"))
+    }
+
+    @Test
+    fun dropsMarkdownAndHtmlTables() {
+        val markdown = prepareSpeech(
+            "Before\n| Name | Secret |\n|---|---|\n| Alice | hunter2 |\nAfter"
+        )
+        assertTrue(markdown.contains("Before"))
+        assertTrue(markdown.contains("After"))
+        assertFalse(markdown.contains("Alice"))
+        assertFalse(markdown.contains("hunter2"))
+        assertFalse(markdown.contains("|"))
+
+        val html = prepareSpeech("Before\n<table><tr><td>cell secret</td></tr></table>\nAfter")
+        assertTrue(html.contains("Before"))
+        assertTrue(html.contains("After"))
+        assertFalse(html.contains("cell secret"))
+    }
+
+    @Test
+    fun dropsUrlsModelTokensAndHiddenThinkTags() {
+        assertEquals("Visit now.", prepareSpeech("Visit https://example.com/a?token=abc now."))
+        assertEquals("", prepareSpeech("https://example.com"))
+
+        val tokens = prepareSpeech("Hello <|endoftext|> [INST] world <s> [CLS]")
+        assertTrue(tokens.contains("Hello"))
+        assertTrue(tokens.contains("world"))
+        assertFalse(tokens.contains("<|"))
+        assertFalse(tokens.contains("INST"))
+        assertFalse(tokens.contains("CLS"))
+        assertFalse(tokens.contains("<s>"))
+
+        val open = "<" + "think" + ">"
+        val close = "<" + "/" + "think" + ">"
+        val think = prepareSpeech("Visible " + open + "hidden chain of thought" + close + " answer")
+        assertTrue(think.contains("Visible"))
+        assertTrue(think.contains("answer"))
+        assertFalse(think.contains("hidden chain"))
+        assertFalse(think.contains("think"))
+
+        val unterminated = prepareSpeech("Hello\n" + open + "unfinished secret reasoning")
+        assertEquals("Hello", unterminated)
+    }
+
+    @Test
+    fun dropsStructuredShellAndTechnicalOutput() {
+        val json = prepareSpeech("Before\n{\"ok\": true, \"items\": [1, 2]}\nAfter")
+        assertTrue(json.contains("Before"))
+        assertTrue(json.contains("After"))
+        assertFalse(json.contains("items"))
+
+        val shell = prepareSpeech("Before\n$ ls -la\nAfter")
+        assertTrue(shell.contains("Before"))
+        assertTrue(shell.contains("After"))
+        assertFalse(shell.contains("ls -la"))
+
+        val technical = prepareSpeech(
+            "Before\n" +
+                "2026-12-24 10:00:00 INFO started\n" +
+                "Traceback (most recent call last):\n" +
+                "  File \"x.py\", line 1\n" +
+                "ValueError: bad\n" +
+                "val x = 1\n" +
+                "After"
+        )
+        assertTrue(technical.contains("Before"))
+        assertTrue(technical.contains("After"))
+        assertFalse(technical.contains("INFO"))
+        assertFalse(technical.contains("Traceback"))
+        assertFalse(technical.contains("ValueError"))
+        assertFalse(technical.contains("val x"))
+    }
+
+    @Test
+    fun dropsCredentialMarkersAndAuthorizationMaterial() {
+        val result = prepareSpeech(
+            "Authorization: Bearer abc123\n" +
+                "Authorization: Basic dXNlcjpwYXNz\n" +
+                "password=hunter2\n" +
+                "api_key: abcdef123456\n" +
+                "sk-test-1234567890\n" +
+                "My password is Swordfish.\n" +
+                "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk"
+        )
+        assertFalse(result.contains("abc123"))
+        assertFalse(result.contains("dXNlcjpwYXNz"))
+        assertFalse(result.contains("hunter2"))
+        assertFalse(result.contains("abcdef123456"))
+        assertFalse(result.contains("Swordfish"))
+        assertFalse(result.contains("sk-test"))
+        assertFalse(result.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(result.contains("Bearer"))
+
+        val pem = prepareSpeech(
+            "Before\n-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----\nAfter"
+        )
+        assertTrue(pem.contains("Before"))
+        assertTrue(pem.contains("After"))
+        assertFalse(pem.contains("MIIE"))
+
+        val discussion = prepareSpeech("The password is required.")
+        assertEquals("The password is required.", discussion)
+    }
+
+    @Test
+    fun retainsNaturalProseDespiteTechnicalLookingWords() {
+        val text = "Python is fun.\n" +
+            "Go to the store.\n" +
+            "Make sure to call me.\n" +
+            "Return the book.\n" +
+            "Select the best option from the list."
+        val result = prepareSpeech(text)
+        assertTrue(result.contains("Python is fun."))
+        assertTrue(result.contains("Go to the store."))
+        assertTrue(result.contains("Make sure to call me."))
+        assertTrue(result.contains("Return the book."))
+        assertTrue(result.contains("Select the best option from the list."))
+    }
+
+    @Test
+    fun nothingSafeProducesEmptyOutput() {
+        assertEquals("", prepareSpeech(""))
+        assertEquals("", prepareSpeech("   \n\t "))
+        assertEquals("", prepareSpeech("```\nrm -rf /\n```"))
+        assertEquals("", prepareSpeech("😀"))
+    }
+
+    @Test
+    fun boundsSpeechLengthAtNaturalEnding() {
+        val sentences = prepareSpeech("This is a sentence. ".repeat(200))
+        assertTrue(sentences.length <= 1_200)
+        assertTrue(sentences.endsWith("."))
+
+        val words = prepareSpeech("word ".repeat(400))
+        assertTrue(words.length <= 1_200)
+        assertTrue(words.endsWith("\u2026"))
+        assertFalse(words.endsWith(" \u2026"))
+
+        val huge = prepareSpeech("Hello. " + "word ".repeat(20_000))
+        assertTrue(huge.startsWith("Hello."))
+        assertTrue(huge.length <= 1_200)
+    }
+}
