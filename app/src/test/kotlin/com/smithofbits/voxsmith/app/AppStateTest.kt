@@ -1,0 +1,88 @@
+package com.smithofbits.voxsmith.app
+
+import com.smithofbits.voxsmith.network.Session
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppStateTest {
+    @Test
+    fun defaultsMatchUiContractAndHoldNoSecrets() {
+        val state = AppState()
+        assertEquals("", state.origin)
+        assertEquals("opencode", state.username)
+        assertEquals("en-US", state.language)
+        assertEquals(1f, state.rate, 0f)
+        assertFalse(state.saved)
+        assertNull(state.version)
+        assertFalse(state.busy)
+        assertNull(state.error)
+        assertTrue(state.sessions.isEmpty())
+        assertFalse(state.more)
+        assertNull(state.selected)
+
+        val rendered = state.toString()
+        assertFalse(rendered.contains("opencode"))
+        assertFalse(rendered.contains("en-US"))
+    }
+
+    @Test
+    fun copyUpdatesOnlyRequestedFields() {
+        val session = Session("id", "title", "dir", "project")
+        val updated = AppState().copy(
+            origin = "https://vox.example.test",
+            saved = true,
+            busy = true,
+            version = "2.6.7",
+            sessions = listOf(session),
+            more = true,
+            selected = session,
+            error = "Something failed",
+        )
+        assertEquals("https://vox.example.test", updated.origin)
+        assertEquals("opencode", updated.username)
+        assertEquals("en-US", updated.language)
+        assertEquals(1f, updated.rate, 0f)
+        assertTrue(updated.saved)
+        assertTrue(updated.busy)
+        assertEquals("2.6.7", updated.version)
+        assertEquals(listOf(session), updated.sessions)
+        assertTrue(updated.more)
+        assertEquals(session, updated.selected)
+        assertEquals("Something failed", updated.error)
+    }
+
+    @Test
+    fun toStringRedactsConfidentialConfigurationSessionsAndErrors() {
+        val session = Session(
+            id = "session-id-secret",
+            title = "session-title-secret",
+            directory = "/home/user/private-project",
+            projectId = "project-id-secret",
+        )
+        val state = AppState(
+            origin = "https://private-origin.example.test",
+            username = "private-account",
+            language = "el-GR",
+            rate = 1.75f,
+            saved = true,
+            version = "version-secret",
+            busy = true,
+            error = "error-detail-secret",
+            sessions = listOf(session),
+            more = true,
+            selected = session,
+        )
+        val rendered = state.toString()
+        val forbidden = listOf(
+            "private-origin", "private-account", "el-GR", "1.75", "version-secret",
+            "error-detail-secret", "session-id-secret", "session-title-secret",
+            "private-project", "project-id-secret",
+        )
+        for (value in forbidden) {
+            assertFalse("toString leaked $value", rendered.contains(value))
+        }
+    }
+}

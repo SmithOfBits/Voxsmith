@@ -1,0 +1,172 @@
+package com.smithofbits.voxsmith.app
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConfigCodecTest {
+    private fun sampleBlob(): ByteArray =
+        CredentialBlob.encode(
+            byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+            ByteArray(24) { (it + 30).toByte() }
+        )!!
+
+    private fun sampleSelection() = StoredSelection(
+        id = "ses_selected",
+        title = "Synthetic session title",
+        directory = "/synthetic/project dir",
+        projectId = "project-secret",
+    )
+
+    private fun sampleConfig(selected: StoredSelection? = sampleSelection()) = StoredConfig(
+        origin = "https://vox.example.test:8443",
+        username = "opencode",
+        language = "en-US",
+        rate = 1.25f,
+        selected = selected,
+        credential = sampleBlob(),
+    )
+
+    @Test
+    fun configRoundTripsAndKeepsCredentialOpaque() {
+        val original = sampleConfig()
+        val decoded = ConfigCodec.decode(ConfigCodec.encode(original))
+        assertNotNull(decoded)
+        assertEquals(original.origin, decoded!!.origin)
+        assertEquals(original.username, decoded.username)
+        assertEquals(original.language, decoded.language)
+        assertEquals(original.rate, decoded.rate, 0f)
+        assertEquals(original.selected, decoded.selected)
+        assertEquals("ses_selected", decoded.selected?.id)
+        assertEquals("Synthetic session title", decoded.selected?.title)
+        assertEquals("/synthetic/project dir", decoded.selected?.directory)
+        assertEquals("project-secret", decoded.selected?.projectId)
+        assertArrayEquals(original.credential, decoded.credential)
+        assertEquals(sampleSelection(), decoded.selected?.toSession()?.toStoredSelection())
+    }
+
+    @Test
+    fun configRoundTripsWithoutSelection() {
+        val decoded = ConfigCodec.decode(ConfigCodec.encode(sampleConfig(selected = null)))
+        assertNotNull(decoded)
+        assertNull(decoded!!.selected)
+    }
+
+    @Test
+    fun persistedToStringDoesNotExposeConfigurationOrCredential() {
+        val config = sampleConfig()
+        val hex = Hex.encode(config.credential)
+        val rendered = config.toString() + config.selected.toString()
+        assertFalse(rendered.contains("vox.example.test"))
+        assertFalse(rendered.contains("opencode"))
+        assertFalse(rendered.contains(hex))
+        assertFalse(rendered.contains("1.25"))
+        assertFalse(rendered.contains("en-US"))
+        assertFalse(rendered.contains("ses_selected"))
+        assertFalse(rendered.contains("Synthetic session title"))
+        assertFalse(rendered.contains("/synthetic/project dir"))
+        assertFalse(rendered.contains("project-secret"))
+    }
+
+    @Test
+    fun selectionMetadataRoundTripsThroughSessionMapping() {
+        val selection = sampleSelection()
+        val session = selection.toSession()
+        assertEquals("ses_selected", session.id)
+        assertEquals("Synthetic session title", session.title)
+        assertEquals("/synthetic/project dir", session.directory)
+        assertEquals("project-secret", session.projectId)
+        assertEquals(selection, session.toStoredSelection())
+    }
+
+    private fun replaceProperty(text: String, key: String, value: String): String =
+        text.lines().joinToString("\n") { line ->
+            if (line.startsWith("$key=") || line.startsWith("$key:")) "$key=$value" else line
+        }
+
+    @Test
+    fun malformedOrTamperedConfigFailsClosed() {
+        val valid = ConfigCodec.encode(sampleConfig())
+        assertNull(ConfigCodec.decode(""))
+        assertNull(ConfigCodec.decode("not a properties file \u0000"))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "format", "3")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "origin", "http://vox.example.test:8443")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "origin", "https://vox.example.test:8443/path")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "origin", "https://user@vox.example.test:8443")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "username", "bad:user")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "credential", "zz")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "language", "")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "language", "en")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "language", "fr-FR")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "selected.id", "bad\u0000id")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "selected.id", "")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "selected.projectId", "")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "selected.directory", "")))
+        // Partial selected metadata is corrupt rather than silently dropping the selection.
+        val lines = valid.lines()
+        assertNull(ConfigCodec.decode(lines.filterNot { it.startsWith("selected.title=") }.joinToString("\n")))
+        assertNull(ConfigCodec.decode(lines.filterNot { it.startsWith("selected.id=") }.joinToString("\n")))
+    }
+
+    @Test
+    fun invalidRateFailsClosed() {
+        val low = StoredConfig("https://vox.example.test", "opencode", "en-US", 0.1f, null, sampleBlob())
+        val high = StoredConfig("https://vox.example.test", "opencode", "en-US", 4f, null, sampleBlob())
+        assertNull(ConfigCodec.decode(ConfigCodec.encode(low)))
+        assertNull(ConfigCodec.decode(ConfigCodec.encode(high)))
+        val tampered = replaceProperty(ConfigCodec.encode(sampleConfig()), "rate", "not-a-number")
+        assertNull(ConfigCodec.decode(tampered))
+    }
+
+    @Test
+    fun credentialBlobFramingRejectsInvalidLayouts() {
+        val iv = ByteArray(12) { it.toByte() }
+        val ciphertext = ByteArray(32) { (it * 3).toByte() }
+        val blob = CredentialBlob.encode(iv, ciphertext)
+        assertNotNull(blob)
+        val decoded = CredentialBlob.decode(blob!!)
+        assertNotNull(decoded)
+        assertArrayEquals(iv, decoded!!.iv)
+        assertArrayEquals(ciphertext, decoded.ciphertext)
+        assertFalse(decoded.toString().contains("1"))
+        assertNull(CredentialBlob.decode(byteArrayOf()))
+        assertNull(CredentialBlob.decode(byteArrayOf(1, 12, 0, 0)))
+        assertNull(CredentialBlob.decode(blob.copyOf(3)))
+        val wrongVersion = blob.copyOf().also { it[0] = 2 }
+        assertNull(CredentialBlob.decode(wrongVersion))
+        val truncated = blob.copyOf(blob.size - 1)
+        assertNotNull(CredentialBlob.decode(truncated))
+        assertNull(CredentialBlob.encode(byteArrayOf(), ciphertext))
+        assertNull(CredentialBlob.encode(iv, byteArrayOf()))
+    }
+
+    @Test
+    fun hexRoundTripsAndRejectsInvalidInput() {
+        val bytes = byteArrayOf(0, 1, 15, 16, 127, -1)
+        assertEquals("00010f107fff", Hex.encode(bytes))
+        assertArrayEquals(bytes, Hex.decode("00010F107FFF"))
+        assertNull(Hex.decode("abc"))
+        assertNull(Hex.decode("zz"))
+        assertArrayEquals(byteArrayOf(), Hex.decode(""))
+    }
+
+    @Test
+    fun credentialAadBindsExactOriginAndUsername() {
+        assertTrue(CredentialBinding.aad("https://a.test", "opencode").contentEquals(
+            CredentialBinding.aad("https://a.test", "opencode")
+        ))
+        assertFalse(CredentialBinding.aad("https://a.test", "opencode").contentEquals(
+            CredentialBinding.aad("https://b.test", "opencode")
+        ))
+        assertFalse(CredentialBinding.aad("https://a.test", "opencode").contentEquals(
+            CredentialBinding.aad("https://a.test", "other")
+        ))
+        assertFalse(SettingsEnvelope.aad().contentEquals(
+            CredentialBinding.aad("https://a.test", "opencode")
+        ))
+    }
+}

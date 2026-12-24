@@ -1,0 +1,152 @@
+package com.smithofbits.voxsmith.app
+
+import java.io.File
+import java.nio.file.Files
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppConfigStorageTest {
+    /** Minimal reversible test cipher; production uses AndroidKeystoreCipher. */
+    private class TestCipher : SecretCipher {
+        private val mask = 0x5A
+
+        override fun encrypt(plaintext: String, aad: ByteArray): ByteArray {
+            require(aad.size <= 255)
+            val data = plaintext.toByteArray(Charsets.UTF_8)
+            val out = ByteArray(2 + aad.size + data.size)
+            out[0] = 0x7B.toByte()
+            out[1] = aad.size.toByte()
+            System.arraycopy(aad, 0, out, 2, aad.size)
+            for (index in data.indices) {
+                out[2 + aad.size + index] = (data[index].toInt() xor mask).toByte()
+            }
+            return out
+        }
+
+        override fun decrypt(blob: ByteArray, aad: ByteArray): String? {
+            if (blob.size < 2 || (blob[0].toInt() and 0xFF) != 0x7B) return null
+            val aadLength = blob[1].toInt() and 0xFF
+            if (aadLength != aad.size || blob.size < 2 + aadLength) return null
+            for (index in aad.indices) {
+                if (blob[2 + index] != aad[index]) return null
+            }
+            val dataSize = blob.size - 2 - aadLength
+            val out = ByteArray(dataSize)
+            for (index in out.indices) {
+                out[index] = (blob[2 + aadLength + index].toInt() xor mask).toByte()
+            }
+            return String(out, Charsets.UTF_8)
+        }
+
+        override fun deleteKey(): Boolean = true
+    }
+
+    private fun sampleBlob(seed: Int): ByteArray =
+        CredentialBlob.encode(
+            ByteArray(12) { (it + seed).toByte() },
+            ByteArray(24) { (it + seed * 2).toByte() }
+        )!!
+
+    @Test
+    fun storageEncryptsSettingsAndReportsMissingCorruptAndRoundTrips() {
+        val directory = Files.createTempDirectory("voxsmith-storage-test").toFile()
+        try {
+            val storage = AppConfigStorage(directory, TestCipher())
+            assertTrue(storage.load() is ConfigLoad.Missing)
+
+            val firstSelection = StoredSelection(
+                id = "session-1",
+                title = "Synthetic session",
+                directory = "/synthetic/project",
+                projectId = "project-1",
+            )
+            val first = StoredConfig(
+                origin = "https://synthetic.invalid",
+                username = "opencode",
+                language = "en-US",
+                rate = 1f,
+                selected = firstSelection,
+                credential = sampleBlob(1),
+            )
+            assertTrue(storage.write(first))
+            val file = File(directory, AppConfigStorage.FILE_NAME)
+            assertTrue(file.exists())
+            assertFalse(File(directory, AppConfigStorage.TEMP_FILE_NAME).exists())
+            val raw = file.readBytes()
+            val rawText = String(raw, Charsets.ISO_8859_1)
+            assertFalse(rawText.contains("synthetic.invalid"))
+            assertFalse(rawText.contains("opencode"))
+            assertFalse(rawText.contains("session-1"))
+            assertFalse(rawText.contains("Synthetic session"))
+            assertFalse(rawText.contains("/synthetic/project"))
+            assertFalse(rawText.contains("en-US"))
+            assertFalse(rawText.contains("credential="))
+
+            val loaded = storage.load()
+            assertTrue(loaded is ConfigLoad.Loaded)
+            val stored = (loaded as ConfigLoad.Loaded).config
+            assertEquals(first.origin, stored.origin)
+            assertEquals(first.username, stored.username)
+            assertEquals(first.language, stored.language)
+            assertEquals(first.rate, stored.rate, 0f)
+            assertEquals(firstSelection, stored.selected)
+            assertTrue(first.credential.contentEquals(stored.credential))
+
+            val second = StoredConfig(
+                origin = "https://other.invalid",
+                username = "alice",
+                language = "el-GR",
+                rate = 2f,
+                selected = null,
+                credential = sampleBlob(2),
+            )
+            assertTrue("Overwriting an existing config should succeed", storage.write(second))
+            val secondLoaded = storage.load() as ConfigLoad.Loaded
+            assertEquals(second.origin, secondLoaded.config.origin)
+            assertEquals(second.username, secondLoaded.config.username)
+            assertEquals("el-GR", secondLoaded.config.language)
+            assertNull(secondLoaded.config.selected)
+
+            val tampered = raw.copyOf()
+            tampered[0] = (tampered[0].toInt() xor 0x7F).toByte()
+            file.writeBytes(tampered)
+            assertTrue("Tampered envelope must fail closed", storage.load() is ConfigLoad.Corrupt)
+
+            file.writeBytes(ByteArray(0))
+            assertTrue("Empty file must fail closed", storage.load() is ConfigLoad.Corrupt)
+            file.writeText("not a valid config", Charsets.UTF_8)
+            assertTrue(storage.load() is ConfigLoad.Corrupt)
+
+            assertTrue(storage.delete())
+            assertTrue(storage.load() is ConfigLoad.Missing)
+            assertFalse(file.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun storageRejectsWriteWhenTargetPathIsNotDirectory() {
+        val directory = Files.createTempDirectory("voxsmith-storage-test").toFile()
+        try {
+            val blocked = File(directory, "not-a-directory")
+            blocked.writeText("x", Charsets.UTF_8)
+            assertTrue(blocked.exists())
+            val storage = AppConfigStorage(blocked, TestCipher())
+            val config = StoredConfig(
+                origin = "https://synthetic.invalid",
+                username = "opencode",
+                language = "en-US",
+                rate = 1f,
+                selected = null,
+                credential = sampleBlob(3),
+            )
+            assertFalse(storage.write(config))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+}
