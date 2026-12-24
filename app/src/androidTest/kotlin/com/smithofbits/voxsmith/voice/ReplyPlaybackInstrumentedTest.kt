@@ -19,6 +19,13 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -36,6 +43,8 @@ class ReplyPlaybackInstrumentedTest {
     }
 
     private class Started(val playback: ReplyPlayback, val fd: FileDescriptor)
+
+    private data class ChunkEvent(val text: String, val completed: Boolean)
 
     @Before
     fun emulatorOnly() = assumeTrue("API 37 emulator only", Build.VERSION.SDK_INT == 37 && isEmulator())
@@ -163,6 +172,114 @@ class ReplyPlaybackInstrumentedTest {
             assertFalse("Rejected sink should close", run.fd.valid())
         } finally {
             cleanup(inst, started)
+        }
+    }
+
+    @Test
+    fun speechQueueKeepsSpeakerAndCleansChunksAcrossConsecutivePlaybacks() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manager = context.getSystemService(AudioManager::class.java)
+        val speakerId = requireNotNull(manager.getAvailableCommunicationDevices()
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }) {
+            "No built-in speaker route"
+        }.id
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            scenario.onActivity { }
+            runBlocking {
+                withContext(Dispatchers.Main.immediate) {
+                    val events = ArrayList<ChunkEvent>()
+                    val chunks = ArrayList<SilentSpeechChunk>()
+                    val callAudio = AndroidCallAudio(context)
+                    var queue: SpeechQueue? = null
+                    var lost = false
+                    try {
+                        callAudio.acquire { lost = true }
+                        assertTrue("Speaker should select", callAudio.select(speakerId))
+                        val texts = listOf(
+                            "Android playback stays on the selected speaker — πρώτη πρόταση.",
+                            "Δεύτερη πρόταση με σημεία στίξης; Second sentence!",
+                            "Τρίτη πρόταση… final bounded chunk.",
+                        )
+                        val speechQueue = SpeechQueue { text ->
+                            SilentSpeechChunk(
+                                seconds = 1,
+                                beforePlayback = {
+                                    callAudio.beforePlayback()
+                                    if (manager.communicationDevice?.id != speakerId ||
+                                        callAudio.selected.value != speakerId ||
+                                        manager.mode != AudioManager.MODE_IN_COMMUNICATION
+                                    ) throw VoiceFailure("Selected speaker route was lost")
+                                    events.add(ChunkEvent(text, completed = false))
+                                },
+                                onCompleted = { events.add(ChunkEvent(text, completed = true)) },
+                            ).also { chunks.add(it) }
+                        }
+                        queue = speechQueue
+                        withTimeout(12_000) { speechQueue.speak(texts.asSequence()) }
+
+                        val expected = texts.flatMap {
+                            listOf(ChunkEvent(it, completed = false), ChunkEvent(it, completed = true))
+                        }
+                        assertEquals("Chunk playback order", expected, events)
+                        assertEquals("Chunk count", texts.size, chunks.size)
+                        for (chunk in chunks) {
+                            assertNotNull("Chunk sink should open", chunk.fd)
+                            assertFalse("Chunk sink should close", chunk.fd?.valid() ?: true)
+                        }
+                        assertEquals("Speaker selection", speakerId, callAudio.selected.value)
+                        assertEquals("Call mode", AudioManager.MODE_IN_COMMUNICATION, manager.mode)
+                        assertEquals("Speaker route", speakerId, manager.communicationDevice?.id)
+                        assertFalse("Call audio should not be lost", lost)
+                    } finally {
+                        runCatching { queue?.stop() }
+                        chunks.forEach { runCatching { it.release() } }
+                        runCatching { callAudio.release() }
+                    }
+                }
+            }
+        } finally {
+            scenario.close()
+        }
+    }
+
+    private inner class SilentSpeechChunk(
+        private val seconds: Int,
+        private val beforePlayback: () -> Unit,
+        private val onCompleted: () -> Unit,
+    ) : SpeechChunk {
+        private var playback: ReplyPlayback? = null
+        var fd: FileDescriptor? = null
+
+        override suspend fun synthesize() {
+            val created = ReplyPlayback(
+                attributes = communicationAttributes(),
+                beforePlayback = beforePlayback,
+            )
+            playback = created
+            val sink = created.openSink() ?: error("Chunk sink unavailable")
+            fd = sink.fileDescriptor
+            writeSilentWav(sink, seconds)
+        }
+
+        override suspend fun play() {
+            val current = playback ?: error("Chunk played before synthesis")
+            suspendCancellableCoroutine<Unit> { continuation ->
+                continuation.invokeOnCancellation { current.release() }
+                current.start(
+                    onCompleted = {
+                        onCompleted()
+                        if (continuation.isActive) continuation.resume(Unit)
+                    },
+                    onFailed = { failure ->
+                        if (continuation.isActive) continuation.resumeWithException(failure)
+                    },
+                )
+            }
+        }
+
+        override fun release() {
+            playback?.release()
         }
     }
 

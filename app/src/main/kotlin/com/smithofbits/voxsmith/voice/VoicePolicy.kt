@@ -13,6 +13,7 @@ internal object VoicePolicy {
     const val SUPPORT_CHECK_TIMEOUT_MS = 5_000L
     const val CAPTURE_TIMEOUT_MS = 60_000L
     const val INIT_TIMEOUT_MS = 10_000L
+    const val MAX_SPEECH_CHUNK_CHARS = 600
 
     const val SPEAK_TIMEOUT_BASE_MS = 15_000L
     const val SPEAK_TIMEOUT_PER_CHAR_MS = 100L
