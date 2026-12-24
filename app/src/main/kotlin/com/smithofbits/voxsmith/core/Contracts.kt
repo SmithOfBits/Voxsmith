@@ -1,0 +1,68 @@
+package com.smithofbits.voxsmith.core
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+interface VoiceInput {
+    suspend fun listen(language: String, onEnd: () -> Unit): String
+    fun stop()
+}
+
+interface VoiceOutput {
+    suspend fun prepare(language: String, rate: Float)
+    suspend fun speak(text: String)
+    fun stop()
+    fun close()
+}
+
+data class Route(val id: Int, val label: String)
+
+interface CallAudio {
+    val routes: StateFlow<List<Route>>
+    val selected: StateFlow<Int?>
+    fun acquire(onLost: () -> Unit)
+    fun select(id: Int?): Boolean
+    fun release()
+}
+
+/** The message is safe to show to the user. */
+class VoiceFailure(message: String) : Exception(message)
+
+interface RemoteSession {
+    suspend fun check(sessionId: String)
+    fun turn(sessionId: String, promptId: String, text: String): Flow<TurnUpdate>
+    suspend fun reply(sessionId: String, request: Request, answer: String)
+}
+
+sealed interface TurnUpdate {
+    data class Finished(val text: String) : TurnUpdate
+    data class Attention(val request: Request) : TurnUpdate
+    data object Waiting : TurnUpdate
+    data object Reconnecting : TurnUpdate
+}
+
+enum class RequestKind { PERMISSION, QUESTION, EXTERNAL }
+
+data class Request(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val kind: RequestKind,
+    val options: Map<String, String> = emptyMap(),
+    val fieldKey: String? = null,
+    val custom: Boolean = false,
+)
+
+data class Line(val user: Boolean, val text: String)
+
+enum class Phase { Ready, Connecting, Listening, Transcribing, Waiting, Speaking, Muted, Reconnecting, Error, Ending }
+
+data class CallState(
+    val phase: Phase = Phase.Ready,
+    val muted: Boolean = false,
+    val error: String? = null,
+    val request: Request? = null,
+    val transcript: List<Line> = emptyList(),
+    val active: Boolean = false,
+    val replying: Boolean = false,
+)
