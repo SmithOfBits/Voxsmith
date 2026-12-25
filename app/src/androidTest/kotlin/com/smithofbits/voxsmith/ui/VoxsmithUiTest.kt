@@ -7,9 +7,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -123,7 +126,7 @@ class VoxsmithUiTest {
     fun activeCallMuteStopAndEndInvokeCallbacks() {
         val events = mutableListOf<String>()
         show {
-            var call by remember { mutableStateOf(CallState(active = true, phase = Phase.Speaking)) }
+            var call by remember { mutableStateOf(CallState(active = true, phase = Phase.Speaking, canStopSpeaking = true)) }
             TestCall(
                 call = call,
                 onToggleMute = {
@@ -139,6 +142,72 @@ class VoxsmithUiTest {
         compose.onNodeWithText("Unmute").assertIsDisplayed()
         compose.onNodeWithText("End").performClick()
         compose.runOnIdle { assertEquals(listOf("stop", "mute", "end"), events) }
+    }
+
+    @Test
+    fun settingsStreamingSwitchTogglesAndExplainsBehavior() {
+        val changes = mutableListOf<Boolean>()
+        show {
+            var streaming by remember { mutableStateOf(false) }
+            SettingsScreen(
+                saved = true,
+                origin = ORIGIN,
+                username = "opencode",
+                language = "en-US",
+                rate = 1f,
+                streaming = streaming,
+                serverVersion = "2.6.7",
+                busy = false,
+                error = null,
+                callActive = false,
+                onConnect = { _, _, _, _ -> },
+                onSpeech = { _, _ -> },
+                onStreaming = {
+                    changes += it
+                    streaming = it
+                },
+                onForget = {},
+                onBack = {},
+                onBrowseSessions = {},
+            )
+        }
+        compose.onNodeWithText("Streaming responses").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(
+            "Starts speech early for tool-free replies when supported. Tool-enabled sessions wait for completion."
+        ).performScrollTo().assertIsDisplayed()
+        val toggle = compose.onNodeWithContentDescription("Streaming responses")
+        toggle.performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(true), changes) }
+        toggle.performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(true, false), changes) }
+    }
+
+    @Test
+    fun stopSpeakingUsesCanStopSpeakingDuringWaitingGaps() {
+        val events = mutableListOf<String>()
+        show {
+            TestCall(
+                call = CallState(
+                    active = true,
+                    phase = Phase.Waiting,
+                    request = Request("perm-wait", "Waiting?", "", RequestKind.PERMISSION),
+                    canStopSpeaking = true,
+                ),
+                onStopSpeaking = { events += "stop" },
+            )
+        }
+        compose.onNodeWithText("Stop speaking").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf("stop"), events) }
+    }
+
+    @Test
+    fun stopSpeakingStaysDisabledWhenCoreFlagIsFalse() {
+        show {
+            TestCall(
+                call = CallState(active = true, phase = Phase.Speaking, canStopSpeaking = false),
+            )
+        }
+        compose.onNodeWithText("Stop speaking").assertIsNotEnabled()
     }
 
     @Test

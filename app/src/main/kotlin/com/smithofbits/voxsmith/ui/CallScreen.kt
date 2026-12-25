@@ -309,6 +309,7 @@ fun CallScreen(
                 ending = ending,
                 muted = call.muted,
                 phase = call.phase,
+                canStopSpeaking = call.canStopSpeaking,
                 hasSession = session != null,
                 routes = routes,
                 selectedRoute = selectedRoute,
@@ -956,6 +957,7 @@ private fun CallDock(
     ending: Boolean,
     muted: Boolean,
     phase: Phase,
+    canStopSpeaking: Boolean,
     hasSession: Boolean,
     routes: List<Route>,
     selectedRoute: Int?,
@@ -1084,7 +1086,7 @@ private fun CallDock(
                             text = "Stop speaking",
                             glyph = Glyph.Stop,
                             onClick = onStopSpeaking,
-                            enabled = !ending && phase == Phase.Speaking,
+                            enabled = !ending && canStopSpeaking,
                             modifier = Modifier.weight(1f),
                         )
                         Box(Modifier.weight(1f)) {

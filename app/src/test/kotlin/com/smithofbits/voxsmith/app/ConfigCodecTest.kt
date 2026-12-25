@@ -22,13 +22,17 @@ class ConfigCodecTest {
         projectId = "project-secret",
     )
 
-    private fun sampleConfig(selected: StoredSelection? = sampleSelection()) = StoredConfig(
+    private fun sampleConfig(
+        selected: StoredSelection? = sampleSelection(),
+        streaming: Boolean = DEFAULT_STREAMING,
+    ) = StoredConfig(
         origin = "https://vox.example.test:8443",
         username = "opencode",
         language = "en-US",
         rate = 1.25f,
         selected = selected,
         credential = sampleBlob(),
+        streaming = streaming,
     )
 
     @Test
@@ -40,6 +44,7 @@ class ConfigCodecTest {
         assertEquals(original.username, decoded.username)
         assertEquals(original.language, decoded.language)
         assertEquals(original.rate, decoded.rate, 0f)
+        assertTrue("Fresh config default streaming should be on", decoded.streaming)
         assertEquals(original.selected, decoded.selected)
         assertEquals("ses_selected", decoded.selected?.id)
         assertEquals("Synthetic session title", decoded.selected?.title)
@@ -54,6 +59,48 @@ class ConfigCodecTest {
         val decoded = ConfigCodec.decode(ConfigCodec.encode(sampleConfig(selected = null)))
         assertNotNull(decoded)
         assertNull(decoded!!.selected)
+    }
+
+    private fun assertUnchangedFields(decoded: StoredConfig) {
+        val baseline = sampleConfig()
+        assertEquals(baseline.origin, decoded.origin)
+        assertEquals(baseline.username, decoded.username)
+        assertEquals(baseline.language, decoded.language)
+        assertEquals(baseline.rate, decoded.rate, 0f)
+        assertEquals(baseline.selected, decoded.selected)
+        assertArrayEquals(baseline.credential, decoded.credential)
+    }
+
+    @Test
+    fun streamingSettingRoundTripsExplicitOnAndOff() {
+        val offDecoded = ConfigCodec.decode(ConfigCodec.encode(sampleConfig(streaming = false)))
+        val onDecoded = ConfigCodec.decode(ConfigCodec.encode(sampleConfig(streaming = true)))
+        assertNotNull(offDecoded)
+        assertNotNull(onDecoded)
+        assertFalse(offDecoded!!.streaming)
+        assertTrue(onDecoded!!.streaming)
+        assertUnchangedFields(offDecoded)
+        assertUnchangedFields(onDecoded)
+    }
+
+    @Test
+    fun legacyConfigMissingStreamingKeyDefaultsOn() {
+        val encoded = ConfigCodec.encode(sampleConfig(streaming = false))
+        val legacy = encoded.lines().filterNot { it.startsWith("streaming=") }.joinToString("\n")
+        assertFalse(legacy.contains("streaming="))
+        val decoded = ConfigCodec.decode(legacy)
+        assertNotNull(decoded)
+        assertTrue("Legacy missing key must default on", decoded!!.streaming)
+        assertEquals(DEFAULT_STREAMING, decoded.streaming)
+        assertUnchangedFields(decoded)
+    }
+
+    @Test
+    fun invalidStreamingValueFailsClosed() {
+        val valid = ConfigCodec.encode(sampleConfig())
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "streaming", "yes")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "streaming", "")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "streaming", "TRUE")))
     }
 
     @Test

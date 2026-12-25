@@ -82,6 +82,7 @@ class AppStorageKeystoreTest {
                 rate = 1.25f,
                 selected = syntheticSelection,
                 credential = credentialBlob,
+                streaming = false,
             )
             assertTrue("Encrypted config write should succeed", sandbox.storage.write(config))
             assertFalse(
@@ -126,6 +127,7 @@ class AppStorageKeystoreTest {
             assertEquals(syntheticUsername, stored.username)
             assertEquals("en-US", stored.language)
             assertEquals(1.25f, stored.rate, 0f)
+            assertFalse("Explicit streaming=false should round-trip", stored.streaming)
             assertEquals(syntheticSelection, stored.selected)
             assertArrayEquals(credentialBlob, stored.credential)
             assertEquals(
@@ -142,6 +144,54 @@ class AppStorageKeystoreTest {
             assertFalse(stored.toString().contains(syntheticSelection.title))
             assertFalse(stored.toString().contains(syntheticSelection.directory))
             assertFalse(stored.toString().contains(syntheticSelection.projectId))
+        } finally {
+            sandbox.cleanup()
+        }
+    }
+
+    @Test
+    fun legacySettingsMissingStreamingKeyDefaultOn() {
+        val sandbox = sandbox()
+        try {
+            val secret = syntheticSecret()
+            val innerAad = CredentialBinding.aad(syntheticOrigin, syntheticUsername)
+            val credentialBlob = sandbox.cipher.encrypt(secret, innerAad)
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            val config = StoredConfig(
+                origin = syntheticOrigin,
+                username = syntheticUsername,
+                language = "en-US",
+                rate = 1f,
+                selected = syntheticSelection,
+                credential = credentialBlob,
+                streaming = false,
+            )
+            val legacyPlaintext = ConfigCodec.encode(config)
+                .lines()
+                .filterNot { it.startsWith("streaming=") }
+                .joinToString("\n")
+            assertFalse(legacyPlaintext.contains("streaming="))
+            val encryptedLegacy = sandbox.cipher.encrypt(legacyPlaintext, SettingsEnvelope.aad())
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            assertTrue("Expected sandbox directory creation", sandbox.directory.mkdirs())
+            configFile(sandbox).writeBytes(encryptedLegacy)
+
+            val loaded = sandbox.storage.load()
+            assertTrue("Expected a loaded legacy config, got $loaded", loaded is ConfigLoad.Loaded)
+            val stored = (loaded as ConfigLoad.Loaded).config
+            assertTrue("Legacy settings without the key must default on", stored.streaming)
+            assertEquals(DEFAULT_STREAMING, stored.streaming)
+            assertEquals(syntheticOrigin, stored.origin)
+            assertEquals(syntheticUsername, stored.username)
+            assertEquals("en-US", stored.language)
+            assertEquals(1f, stored.rate, 0f)
+            assertEquals(syntheticSelection, stored.selected)
+            assertArrayEquals(credentialBlob, stored.credential)
+            assertEquals(
+                "Legacy encrypted credential must still decrypt after migration",
+                secret,
+                sandbox.cipher.decrypt(stored.credential, innerAad)
+            )
         } finally {
             sandbox.cleanup()
         }

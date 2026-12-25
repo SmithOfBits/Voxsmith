@@ -138,6 +138,7 @@ fun VoxApp(viewModel: VoxViewModel) {
             username = state.username,
             language = state.language,
             rate = state.rate,
+            streaming = state.streaming,
             serverVersion = state.version,
             busy = state.busy,
             error = state.error,
@@ -146,6 +147,7 @@ fun VoxApp(viewModel: VoxViewModel) {
                 viewModel.connect(origin, username, secret, pair)
             },
             onSpeech = { language, rate -> viewModel.speech(language, rate) },
+            onStreaming = { enabled -> viewModel.streaming(enabled) },
             onForget = { viewModel.forget() },
             onBack = { route = ROUTE_SESSIONS },
             onBrowseSessions = { route = ROUTE_SESSIONS },

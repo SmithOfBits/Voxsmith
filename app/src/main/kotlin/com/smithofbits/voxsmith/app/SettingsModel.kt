@@ -51,9 +51,13 @@ internal class StoredConfig(
     val rate: Float,
     val selected: StoredSelection?,
     val credential: ByteArray,
+    val streaming: Boolean = DEFAULT_STREAMING,
 ) {
     override fun toString(): String = "StoredConfig(configured=true)"
 }
+
+/** Shared default for legacy configs without a key and fresh/reset settings. */
+internal const val DEFAULT_STREAMING = true
 
 internal sealed class ConfigLoad {
     object Missing : ConfigLoad()
@@ -158,6 +162,7 @@ internal object ConfigCodec {
         properties.setProperty("username", config.username)
         properties.setProperty("language", config.language)
         properties.setProperty("rate", config.rate.toString())
+        properties.setProperty("streaming", config.streaming.toString())
         config.selected?.let { selected ->
             properties.setProperty("selected.id", selected.id)
             properties.setProperty("selected.title", selected.title)
@@ -191,6 +196,13 @@ internal object ConfigCodec {
         val rate = properties.getProperty("rate")?.toFloatOrNull() ?: return null
         if (!rate.isFinite() || rate < SpeechRules.MIN_RATE || rate > SpeechRules.MAX_RATE) return null
 
+        val streaming = when (properties.getProperty("streaming")) {
+            null -> DEFAULT_STREAMING
+            "true" -> true
+            "false" -> false
+            else -> return null
+        }
+
         val hasSelected = SELECTED_KEYS.any { properties.getProperty(it) != null }
         val selected = if (hasSelected) decodeSelection(properties) ?: return null else null
 
@@ -198,7 +210,7 @@ internal object ConfigCodec {
         val credential = Hex.decode(credentialHex) ?: return null
         if (CredentialBlob.decode(credential) == null) return null
 
-        return StoredConfig(origin, username, language, rate, selected, credential)
+        return StoredConfig(origin, username, language, rate, selected, credential, streaming)
     }
 
     private fun decodeSelection(properties: Properties): StoredSelection? {

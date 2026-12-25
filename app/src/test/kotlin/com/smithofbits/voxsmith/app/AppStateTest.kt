@@ -15,6 +15,8 @@ class AppStateTest {
         assertEquals("opencode", state.username)
         assertEquals("en-US", state.language)
         assertEquals(1f, state.rate, 0f)
+        assertTrue(DEFAULT_STREAMING)
+        assertTrue("Fresh settings default streaming on", state.streaming)
         assertFalse(state.saved)
         assertNull(state.version)
         assertFalse(state.busy)
@@ -33,6 +35,7 @@ class AppStateTest {
         val session = Session("id", "title", "dir", "project")
         val updated = AppState().copy(
             origin = "https://vox.example.test",
+            streaming = false,
             saved = true,
             busy = true,
             version = "2.6.7",
@@ -45,6 +48,7 @@ class AppStateTest {
         assertEquals("opencode", updated.username)
         assertEquals("en-US", updated.language)
         assertEquals(1f, updated.rate, 0f)
+        assertFalse(updated.streaming)
         assertTrue(updated.saved)
         assertTrue(updated.busy)
         assertEquals("2.6.7", updated.version)
@@ -67,6 +71,7 @@ class AppStateTest {
             username = "private-account",
             language = "el-GR",
             rate = 1.75f,
+            streaming = false,
             saved = true,
             version = "version-secret",
             busy = true,

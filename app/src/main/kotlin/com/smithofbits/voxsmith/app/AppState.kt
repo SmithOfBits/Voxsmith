@@ -12,6 +12,7 @@ data class AppState(
     val username: String = "opencode",
     val language: String = "en-US",
     val rate: Float = 1f,
+    val streaming: Boolean = DEFAULT_STREAMING,
     val saved: Boolean = false,
     val version: String? = null,
     val busy: Boolean = false,
@@ -24,5 +25,5 @@ data class AppState(
         "AppState(saved=$saved, busy=$busy, version=${if (version != null) "set" else "none"}, " +
             "error=${if (error != null) "set" else "none"}, sessions=${sessions.size}, " +
             "more=$more, selected=${selected != null}, language=${if (language.isNotEmpty()) "set" else "none"}, " +
-            "rate=${if (rate.isFinite()) "set" else "invalid"})"
+            "rate=${if (rate.isFinite()) "set" else "invalid"}, streaming=$streaming)"
 }

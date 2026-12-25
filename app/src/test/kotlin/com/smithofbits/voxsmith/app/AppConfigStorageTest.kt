@@ -70,6 +70,7 @@ class AppConfigStorageTest {
                 rate = 1f,
                 selected = firstSelection,
                 credential = sampleBlob(1),
+                streaming = false,
             )
             assertTrue(storage.write(first))
             val file = File(directory, AppConfigStorage.FILE_NAME)
@@ -92,6 +93,7 @@ class AppConfigStorageTest {
             assertEquals(first.username, stored.username)
             assertEquals(first.language, stored.language)
             assertEquals(first.rate, stored.rate, 0f)
+            assertFalse("Explicit streaming=false should persist", stored.streaming)
             assertEquals(firstSelection, stored.selected)
             assertTrue(first.credential.contentEquals(stored.credential))
 
@@ -102,12 +104,14 @@ class AppConfigStorageTest {
                 rate = 2f,
                 selected = null,
                 credential = sampleBlob(2),
+                streaming = true,
             )
             assertTrue("Overwriting an existing config should succeed", storage.write(second))
             val secondLoaded = storage.load() as ConfigLoad.Loaded
             assertEquals(second.origin, secondLoaded.config.origin)
             assertEquals(second.username, secondLoaded.config.username)
             assertEquals("el-GR", secondLoaded.config.language)
+            assertTrue("Explicit streaming=true should persist", secondLoaded.config.streaming)
             assertNull(secondLoaded.config.selected)
 
             val tampered = raw.copyOf()

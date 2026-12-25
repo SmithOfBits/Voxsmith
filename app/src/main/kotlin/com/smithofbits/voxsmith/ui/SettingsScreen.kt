@@ -34,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -70,7 +71,7 @@ import kotlin.math.round
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val APP_VERSION = "0.1.0"
+private const val APP_VERSION = "0.2.0"
 private const val MIN_RATE = 0.5f
 private const val MAX_RATE = 2.0f
 private const val RATE_STEPS = 14
@@ -126,12 +127,14 @@ fun SettingsScreen(
     username: String,
     language: String,
     rate: Float,
+    streaming: Boolean,
     serverVersion: String?,
     busy: Boolean,
     error: String?,
     callActive: Boolean,
     onConnect: (origin: String, username: String, secret: String, pair: Boolean) -> Unit,
     onSpeech: (language: String, rate: Float) -> Unit,
+    onStreaming: (Boolean) -> Unit,
     onForget: () -> Unit,
     onBack: () -> Unit,
     onBrowseSessions: () -> Unit,
@@ -697,6 +700,32 @@ fun SettingsScreen(
                 Text("0.5× slow", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                 Text("1.0× normal", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                 Text("2.0× fast", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Streaming responses",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "Starts speech early for tool-free replies when supported. Tool-enabled sessions wait for completion.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = streaming,
+                    onCheckedChange = onStreaming,
+                    modifier = Modifier.semantics { contentDescription = "Streaming responses" },
+                )
             }
 
             Spacer(Modifier.height(20.dp))
