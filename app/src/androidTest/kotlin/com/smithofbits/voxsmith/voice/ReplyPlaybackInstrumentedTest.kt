@@ -22,6 +22,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -189,9 +192,11 @@ class ReplyPlaybackInstrumentedTest {
             runBlocking {
                 withContext(Dispatchers.Main.immediate) {
                     val events = ArrayList<ChunkEvent>()
+                    val startedEvents = ArrayList<String>()
                     val chunks = ArrayList<SilentSpeechChunk>()
                     val callAudio = AndroidCallAudio(context)
                     var queue: SpeechQueue? = null
+                    var feeder: Job? = null
                     var lost = false
                     try {
                         callAudio.acquire { lost = true }
@@ -201,6 +206,8 @@ class ReplyPlaybackInstrumentedTest {
                             "Δεύτερη πρόταση με σημεία στίξης; Second sentence!",
                             "Τρίτη πρόταση… final bounded chunk.",
                         )
+                        val blocks = Channel<String?>()
+                        val completed = Channel<Unit>(1)
                         val speechQueue = SpeechQueue { text ->
                             SilentSpeechChunk(
                                 seconds = 1,
@@ -212,16 +219,31 @@ class ReplyPlaybackInstrumentedTest {
                                     ) throw VoiceFailure("Selected speaker route was lost")
                                     events.add(ChunkEvent(text, completed = false))
                                 },
-                                onCompleted = { events.add(ChunkEvent(text, completed = true)) },
+                                onStarted = { startedEvents.add(text) },
+                                onCompleted = {
+                                    events.add(ChunkEvent(text, completed = true))
+                                    completed.trySend(Unit)
+                                },
                             ).also { chunks.add(it) }
                         }
                         queue = speechQueue
-                        withTimeout(12_000) { speechQueue.speak(texts.asSequence()) }
+                        feeder = launch {
+                            for (text in texts) {
+                                blocks.send(text)
+                                completed.receive()
+                            }
+                            blocks.send(null)
+                        }
+                        withTimeout(12_000) {
+                            speechQueue.speak(next = { blocks.receive() })
+                        }
+                        feeder.join()
 
                         val expected = texts.flatMap {
                             listOf(ChunkEvent(it, completed = false), ChunkEvent(it, completed = true))
                         }
                         assertEquals("Chunk playback order", expected, events)
+                        assertEquals("Chunk start order", texts, startedEvents)
                         assertEquals("Chunk count", texts.size, chunks.size)
                         for (chunk in chunks) {
                             assertNotNull("Chunk sink should open", chunk.fd)
@@ -232,6 +254,7 @@ class ReplyPlaybackInstrumentedTest {
                         assertEquals("Speaker route", speakerId, manager.communicationDevice?.id)
                         assertFalse("Call audio should not be lost", lost)
                     } finally {
+                        runCatching { feeder?.cancel() }
                         runCatching { queue?.stop() }
                         chunks.forEach { runCatching { it.release() } }
                         runCatching { callAudio.release() }
@@ -247,6 +270,7 @@ class ReplyPlaybackInstrumentedTest {
         private val seconds: Int,
         private val beforePlayback: () -> Unit,
         private val onCompleted: () -> Unit,
+        private val onStarted: () -> Unit = {},
     ) : SpeechChunk {
         private var playback: ReplyPlayback? = null
         var fd: FileDescriptor? = null
@@ -254,6 +278,7 @@ class ReplyPlaybackInstrumentedTest {
         override suspend fun synthesize() {
             val created = ReplyPlayback(
                 attributes = communicationAttributes(),
+                onStarted = onStarted,
                 beforePlayback = beforePlayback,
             )
             playback = created

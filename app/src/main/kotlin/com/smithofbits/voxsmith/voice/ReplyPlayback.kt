@@ -22,6 +22,7 @@ import com.smithofbits.voxsmith.core.VoiceFailure
  */
 internal class ReplyPlayback(
     private val attributes: AudioAttributes,
+    private val onStarted: () -> Unit = {},
     private val beforePlayback: () -> Unit = {},
 ) {
     private var sink: ParcelFileDescriptor? = null
@@ -45,7 +46,8 @@ internal class ReplyPlayback(
     /**
      * Starts playback from the sink after TTS synthesis completes. Exactly one completion or
      * failure callback is delivered on the main thread unless [release] supersedes it first.
-     * [beforePlayback] runs immediately before `MediaPlayer.start()` for route checks.
+     * [beforePlayback] runs immediately before `MediaPlayer.start()` for route checks, and
+     * [onStarted] runs after `MediaPlayer.start()` succeeds.
      */
     fun start(onCompleted: () -> Unit, onFailed: (VoiceFailure) -> Unit) {
         if (released || started) return
@@ -99,6 +101,7 @@ internal class ReplyPlayback(
             beforePlayback()
             if (released || player !== currentPlayer) return
             currentPlayer.start()
+            onStarted()
         } catch (e: Exception) {
             fail(e as? VoiceFailure ?: VoiceFailure(PLAYBACK_START_ERROR))
         }

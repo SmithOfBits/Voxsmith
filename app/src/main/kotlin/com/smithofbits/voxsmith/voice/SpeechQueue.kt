@@ -18,35 +18,50 @@ internal interface SpeechChunk {
 }
 
 /**
- * Main-confined speaker for one settled reply split into chunks. While a chunk plays, at most
- * one following chunk is synthesized ahead. [stop] cancels only the active sequence, releasing
- * live chunks without cancelling the caller.
+ * Main-confined speaker for one reply supplied as chunks or by a suspending streaming source.
+ * While a chunk plays, at most one following chunk is resolved and synthesized ahead. [stop]
+ * cancels only the active sequence, releasing live chunks without cancelling the caller.
  */
 internal class SpeechQueue(private val createChunk: (String) -> SpeechChunk) {
     private var active: Active? = null
 
     suspend fun speak(chunks: Sequence<String>) {
+        val iterator = chunks.iterator()
+        speak(next = { if (iterator.hasNext()) iterator.next() else null })
+    }
+
+    suspend fun speak(
+        onBusy: (Boolean) -> Unit = {},
+        next: suspend () -> String?,
+    ) {
         active?.let { previous ->
             previous.stop()
             if (active === previous) active = null
         }
-        val run = Active()
+        val run = Active(onBusy)
         active = run
         try {
             coroutineScope {
                 run.job = currentCoroutineContext()[Job]
-                val iterator = chunks.iterator()
-                if (!iterator.hasNext()) return@coroutineScope
                 currentCoroutineContext().ensureActive()
-                val firstText = iterator.next()
+                val firstText = next() ?: return@coroutineScope
+                currentCoroutineContext().ensureActive()
+                if (run.stopped) return@coroutineScope
                 var current = run.track(createChunk(firstText))
+                run.setBusy(true)
+                currentCoroutineContext().ensureActive()
                 current.synthesizeBounded(firstText.length)
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val next = if (iterator.hasNext()) {
-                        async(start = CoroutineStart.UNDISPATCHED) {
-                            val text = iterator.next()
+                    var fetched = false
+                    val lookahead = async(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            val text = next() ?: return@async null
+                            currentCoroutineContext().ensureActive()
+                            if (run.stopped) return@async null
+                            fetched = true
                             val chunk = run.track(createChunk(text))
+                            run.setBusy(true)
                             try {
                                 chunk.synthesizeBounded(text.length)
                                 chunk
@@ -54,9 +69,10 @@ internal class SpeechQueue(private val createChunk: (String) -> SpeechChunk) {
                                 run.release(chunk)
                                 throw e
                             }
+                        } catch (e: Exception) {
+                            if (e !is CancellationException) run.recordFailure(e)
+                            throw e
                         }
-                    } else {
-                        null
                     }
                     currentCoroutineContext().ensureActive()
                     try {
@@ -64,17 +80,23 @@ internal class SpeechQueue(private val createChunk: (String) -> SpeechChunk) {
                     } finally {
                         run.release(current)
                     }
-                    if (next == null) break
-                    current = next.await()
+                    if (!fetched) run.setBusy(false)
+                    val nextChunk = lookahead.await()
+                    if (nextChunk == null) {
+                        run.setBusy(false)
+                        break
+                    }
+                    current = nextChunk
                 }
             }
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
-            if (!run.stopped) throw wrapFailure(e)
+            if (!run.stopped) throw wrapFailure(run.failure ?: e)
         } catch (e: Exception) {
-            throw wrapFailure(e)
+            throw wrapFailure(run.failure ?: e)
         } finally {
             run.releaseAll()
+            run.setBusy(false)
             if (active === run) active = null
         }
     }
@@ -96,10 +118,22 @@ internal class SpeechQueue(private val createChunk: (String) -> SpeechChunk) {
     private fun wrapFailure(cause: Throwable): VoiceFailure =
         cause as? VoiceFailure ?: VoiceFailure("Speech playback failed. Try again.")
 
-    private class Active {
+    private inner class Active(private val onBusy: (Boolean) -> Unit) {
         var job: Job? = null
         var stopped = false
+        var failure: Throwable? = null
+        private var busy = false
         private val live = ArrayList<SpeechChunk>()
+
+        fun recordFailure(cause: Throwable) {
+            if (failure == null) failure = cause
+        }
+
+        fun setBusy(value: Boolean) {
+            if (stopped || active !== this || busy == value) return
+            busy = value
+            onBusy(value)
+        }
 
         fun track(chunk: SpeechChunk): SpeechChunk {
             if (stopped) releaseChunk(chunk) else live.add(chunk)

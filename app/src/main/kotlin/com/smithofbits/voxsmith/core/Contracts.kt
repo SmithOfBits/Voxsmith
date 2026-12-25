@@ -11,6 +11,22 @@ interface VoiceInput {
 interface VoiceOutput {
     suspend fun prepare(language: String, rate: Float)
     suspend fun speak(text: String)
+    suspend fun speakStream(
+        timing: TurnTiming,
+        onBusy: (Boolean) -> Unit,
+        next: suspend () -> String?,
+    ) {
+        while (true) {
+            val text = next() ?: return
+            if (text.isBlank()) continue
+            onBusy(true)
+            try {
+                speak(text)
+            } finally {
+                onBusy(false)
+            }
+        }
+    }
     fun stop()
     fun close()
 }
@@ -31,10 +47,19 @@ class VoiceFailure(message: String) : Exception(message)
 interface RemoteSession {
     suspend fun check(sessionId: String)
     fun turn(sessionId: String, promptId: String, text: String): Flow<TurnUpdate>
+    fun turn(
+        sessionId: String,
+        promptId: String,
+        text: String,
+        streaming: Boolean,
+        timing: TurnTiming,
+    ): Flow<TurnUpdate> = turn(sessionId, promptId, text)
     suspend fun reply(sessionId: String, request: Request, answer: String)
 }
 
 sealed interface TurnUpdate {
+    data class Preview(val text: String) : TurnUpdate
+    data object Invalidated : TurnUpdate
     data class Finished(val text: String) : TurnUpdate
     data class Attention(val request: Request) : TurnUpdate
     data object Waiting : TurnUpdate
@@ -65,4 +90,5 @@ data class CallState(
     val transcript: List<Line> = emptyList(),
     val active: Boolean = false,
     val replying: Boolean = false,
+    val canStopSpeaking: Boolean = phase == Phase.Speaking,
 )

@@ -6,6 +6,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -227,6 +228,225 @@ class SpeechQueueTest {
         assertEquals(Triple(2, 1, 1), Triple(h.maxLive, h.maxPlaying, h.maxSynthing))
     }
 
+    @Test
+    fun streamingStarvationReleasesCurrentBeforeAwaitingNextAndResumesLookahead() = runTest {
+        val h = Harness(this)
+        val source = StreamSource()
+        val busy = mutableListOf<Boolean>()
+        source.offer("one")
+        val job = h.speakStream({ busy += it }, source::next)
+        runCurrent()
+        assertEquals(listOf(true), busy)
+        h.chunks[0].synth.complete(Unit)
+        runCurrent()
+        assertEquals(2 to 1, source.calls to h.chunks[0].playCalls)
+        h.chunks[0].play.complete(Unit)
+        runCurrent()
+        assertEquals(0, h.live)
+        assertEquals(listOf(true, false), busy)
+        assertTrue(job.isActive)
+        source.offer("two")
+        runCurrent()
+        assertEquals(2 to 1, h.chunks.size to h.live)
+        assertEquals(listOf(true, false, true), busy)
+        h.chunks[1].synth.complete(Unit)
+        runCurrent()
+        assertEquals(1 to 3, h.chunks[1].playCalls to source.calls)
+        h.chunks[1].play.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(true, false, true, false), busy)
+        assertTrue(job.isActive)
+        source.offer(null)
+        runCurrent()
+        assertTrue(job.isCompleted && !job.isCancelled)
+        assertEquals(listOf(true, false, true, false), busy)
+        assertEquals(2, h.chunks.size)
+        h.assertReleasedOnce()
+    }
+
+    @Test
+    fun streamingKeepsBusyAndPullsAtMostOneLookaheadWithTwoLiveChunks() = runTest {
+        val h = Harness(this)
+        val source = StreamSource()
+        val busy = mutableListOf<Boolean>()
+        source.offer("one")
+        source.offer("two")
+        source.offer("three")
+        val job = h.speakStream({ busy += it }, source::next)
+        runCurrent()
+        assertEquals(listOf(true), busy)
+        h.chunks[0].synth.complete(Unit)
+        runCurrent()
+        assertEquals(2 to 2, source.calls to h.live)
+        assertEquals(1 to 0, h.chunks[0].playCalls to h.chunks[1].playCalls)
+        h.chunks[1].synth.complete(Unit)
+        runCurrent()
+        assertEquals(2, source.calls)
+        assertEquals(listOf(true), busy)
+        h.chunks[0].play.complete(Unit)
+        runCurrent()
+        assertEquals(3 to 2, source.calls to h.live)
+        assertEquals(1 to 1, h.chunks[0].releaseCalls to h.chunks[1].playCalls)
+        assertEquals(1, h.chunks[2].synthCalls)
+        assertEquals(listOf(true), busy)
+        source.offer(null)
+        h.chunks[2].synth.complete(Unit)
+        runCurrent()
+        h.chunks[1].play.complete(Unit)
+        runCurrent()
+        assertEquals(4 to 1, source.calls to h.live)
+        assertEquals(1, h.chunks[1].releaseCalls)
+        assertEquals(1, h.chunks[2].playCalls)
+        assertEquals(listOf(true), busy)
+        h.chunks[2].play.complete(Unit)
+        runCurrent()
+        assertTrue(job.isCompleted && !job.isCancelled)
+        assertEquals(listOf(true, false), busy)
+        assertEquals(Triple(2, 1, 1), Triple(h.maxLive, h.maxSynthing, h.maxPlaying))
+        h.assertReleasedOnce()
+    }
+
+    @Test
+    fun stopDuringStreamingReleasesResourcesAndSuppressesCallbacks() = runTest {
+        for (stage in StopStage.entries) {
+            val h = Harness(this)
+            val source = StreamSource()
+            val busy = mutableListOf<Boolean>()
+            when (stage) {
+                StopStage.WAITING_FOR_FIRST -> Unit
+                StopStage.LOOKAHEAD_SYNTHESIZING -> { source.offer("one"); source.offer("two") }
+                else -> source.offer("one")
+            }
+            val job = h.speakStream({ busy += it }, source::next)
+            runCurrent()
+            when (stage) {
+                StopStage.WAITING_FOR_FIRST -> {
+                    assertTrue(job.isActive)
+                    assertTrue(h.chunks.isEmpty() && busy.isEmpty())
+                }
+                StopStage.FIRST_SYNTHESIS -> {
+                    assertEquals(1, h.chunks[0].synthCalls)
+                    assertEquals(0, h.chunks[0].playCalls)
+                    assertEquals(listOf(true), busy)
+                }
+                else -> {
+                    h.chunks[0].synth.complete(Unit)
+                    runCurrent()
+                    assertEquals(1, h.chunks[0].playCalls)
+                }
+            }
+            if (stage == StopStage.LOOKAHEAD_SYNTHESIZING) {
+                assertEquals(2 to 1, h.chunks.size to h.chunks[1].synthCalls)
+                assertEquals(2, h.live)
+            }
+            if (stage == StopStage.STARVED_AFTER_PLAY) {
+                h.chunks[0].play.complete(Unit)
+                runCurrent()
+                assertEquals(0, h.live)
+                assertTrue(job.isActive)
+            }
+            val expectedBusy = when (stage) {
+                StopStage.WAITING_FOR_FIRST -> emptyList()
+                StopStage.STARVED_AFTER_PLAY -> listOf(true, false)
+                else -> listOf(true)
+            }
+            val stagedChunks = h.chunks.size
+            assertEquals(expectedBusy, busy)
+            h.queue.stop()
+            assertEquals(stagedChunks, h.chunks.count { it.releaseCalls == 1 })
+            runCurrent()
+            assertTrue(job.isCompleted && !job.isCancelled)
+            assertEquals(expectedBusy, busy)
+            source.offer("late")
+            runCurrent()
+            assertEquals(stagedChunks, h.chunks.size)
+            assertEquals(expectedBusy, busy)
+            h.assertReleasedOnce()
+        }
+    }
+
+    @Test
+    fun streamingNextFailurePropagatesVoiceFailureAndCleansUp() = runTest {
+        val h = Harness(this)
+        val second = CompletableDeferred<String?>()
+        var calls = 0
+        val busy = mutableListOf<Boolean>()
+        val result = h.streamResult({ busy += it }) {
+            calls++
+            if (calls == 1) "one" else second.await()
+        }
+        runCurrent()
+        h.chunks[0].synth.complete(Unit)
+        runCurrent()
+        assertEquals(1 to 2, h.chunks[0].playCalls to calls)
+        second.completeExceptionally(VoiceFailure("stream failed"))
+        runCurrent()
+        assertEquals("stream failed", (result.await() as? VoiceFailure)?.message)
+        assertEquals(0, h.chunks[0].playOk)
+        assertEquals(listOf(true, false), busy)
+        h.assertReleasedOnce()
+
+        val early = Harness(this)
+        val earlyBusy = mutableListOf<Boolean>()
+        val earlyResult = early.streamResult({ earlyBusy += it }) {
+            throw VoiceFailure("early failed")
+        }
+        runCurrent()
+        assertEquals("early failed", (earlyResult.await() as? VoiceFailure)?.message)
+        assertTrue(earlyBusy.isEmpty() && early.chunks.isEmpty())
+
+        val immediate = Harness(this)
+        var immediateCalls = 0
+        val immediateResult = immediate.streamResult {
+            immediateCalls++
+            if (immediateCalls == 1) "one" else throw VoiceFailure("immediate failed")
+        }
+        runCurrent()
+        immediate.chunks[0].synth.complete(Unit)
+        runCurrent()
+        assertEquals("immediate failed", (immediateResult.await() as? VoiceFailure)?.message)
+        assertEquals(0, immediate.chunks[0].playCalls)
+        immediate.assertReleasedOnce()
+    }
+
+    @Test
+    fun speechBlockChunkerSplitsEachBlockBeforePullingTheNext() = runTest {
+        val blocks = mutableListOf<String?>("abcdefghij", "   ", "klmno", null)
+        var pulls = 0
+        val chunker = SpeechBlockChunker(5) {
+            pulls++
+            blocks.removeAt(0)
+        }
+        assertEquals("abcde" to 1, chunker.next() to pulls)
+        assertEquals("fghij" to 1, chunker.next() to pulls)
+        assertEquals("klmno" to 3, chunker.next() to pulls)
+        assertNull(chunker.next())
+        assertEquals(4, pulls)
+    }
+
+    private enum class StopStage {
+        WAITING_FOR_FIRST,
+        FIRST_SYNTHESIS,
+        PLAYING_STARVED,
+        LOOKAHEAD_SYNTHESIZING,
+        STARVED_AFTER_PLAY,
+    }
+
+    private class StreamSource {
+        private val channel = Channel<String?>(3)
+        var calls = 0
+            private set
+
+        fun offer(value: String?) {
+            check(channel.trySend(value).isSuccess)
+        }
+
+        suspend fun next(): String? {
+            calls++
+            return channel.receive()
+        }
+    }
+
     private class Harness(private val scope: TestScope) {
         val queue = SpeechQueue(::create)
         val chunks = mutableListOf<GatedChunk>()
@@ -242,6 +462,16 @@ class SpeechQueueTest {
         fun speak(vararg texts: String): Job = scope.launch { queue.speak(texts.asSequence()) }
         fun result(vararg texts: String): Deferred<Throwable?> = scope.async {
             try { queue.speak(texts.asSequence()); null } catch (t: Throwable) { t }
+        }
+        fun speakStream(
+            onBusy: (Boolean) -> Unit = {},
+            next: suspend () -> String?,
+        ): Job = scope.launch { queue.speak(onBusy, next) }
+        fun streamResult(
+            onBusy: (Boolean) -> Unit = {},
+            next: suspend () -> String?,
+        ): Deferred<Throwable?> = scope.async {
+            try { queue.speak(onBusy, next); null } catch (t: Throwable) { t }
         }
         private fun create(text: String): SpeechChunk {
             val index = chunks.size

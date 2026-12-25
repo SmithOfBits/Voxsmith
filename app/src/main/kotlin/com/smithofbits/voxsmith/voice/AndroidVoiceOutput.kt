@@ -8,6 +8,7 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.smithofbits.voxsmith.core.TurnTiming
 import com.smithofbits.voxsmith.core.VoiceFailure
 import com.smithofbits.voxsmith.core.VoiceOutput
 import com.smithofbits.voxsmith.speech.speechChunks
@@ -20,6 +21,34 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+/**
+ * Lazily turns prepared cumulative suffix blocks from a streaming reply into bounded chunks,
+ * splitting each block before pulling the next one.
+ */
+internal class SpeechBlockChunker(
+    private val maxChars: Int,
+    private val nextBlock: suspend () -> String?,
+) {
+    private var iterator: Iterator<String>? = null
+
+    init {
+        require(maxChars > 0) { "maxChars must be positive" }
+    }
+
+    suspend fun next(): String? {
+        while (true) {
+            val current = iterator
+            if (current != null && current.hasNext()) {
+                val chunk = current.next()
+                if (chunk.isNotBlank()) return chunk
+                continue
+            }
+            val block = nextBlock() ?: return null
+            iterator = speechChunks(block, maxChars).iterator()
+        }
+    }
+}
 
 /**
  * Offline-only TTS output. The engine is created lazily, configured with a local
@@ -42,7 +71,7 @@ class AndroidVoiceOutput(
     private var prepared = false
     private var activeInit: InitOperation? = null
     private var activeSynthesis: SynthesisOperation? = null
-    private val speechQueue = SpeechQueue { text -> AndroidSpeechChunk(text) }
+    private var speechQueue: SpeechQueue? = null
 
     private val progressListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
@@ -120,7 +149,7 @@ class AndroidVoiceOutput(
                 )
             }
 
-            speechQueue.stop()
+            speechQueue?.stop()
             if (tts == null) ensureEngine()
             val engine = tts ?: throw VoiceFailure(
                 "Text-to-speech isn't available on this device. Install a speech engine in Settings and try again."
@@ -162,28 +191,57 @@ class AndroidVoiceOutput(
     }
 
     override suspend fun speak(text: String) {
+        var pending: String? = text
+        speakStream(
+            timing = TurnTiming(),
+            onBusy = {},
+            next = {
+                val block = pending
+                pending = null
+                block
+            },
+        )
+    }
+
+    override suspend fun speakStream(
+        timing: TurnTiming,
+        onBusy: (Boolean) -> Unit,
+        next: suspend () -> String?,
+    ) {
         withContext(Dispatchers.Main.immediate) {
             if (!prepared || tts == null) {
                 throw VoiceFailure("Speech output isn't ready yet. Try again.")
             }
-            if (text.isBlank()) return@withContext
-            try {
-                val maxChars = minOf(
-                    VoicePolicy.MAX_SPEECH_CHUNK_CHARS,
-                    TextToSpeech.getMaxSpeechInputLength(),
-                )
-                speechQueue.speak(speechChunks(text, maxChars))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw e as? VoiceFailure ?: VoiceFailure("Speech playback failed. Try again.")
-            }
+            runSpeech(timing, onBusy, next)
+        }
+    }
+
+    private suspend fun runSpeech(
+        timing: TurnTiming,
+        onBusy: (Boolean) -> Unit,
+        next: suspend () -> String?,
+    ) {
+        val chunker = SpeechBlockChunker(
+            minOf(VoicePolicy.MAX_SPEECH_CHUNK_CHARS, TextToSpeech.getMaxSpeechInputLength()),
+            next,
+        )
+        val queue = SpeechQueue { text -> AndroidSpeechChunk(text, timing) }
+        try {
+            speechQueue?.stop()
+            speechQueue = queue
+            queue.speak(onBusy) { chunker.next() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw e as? VoiceFailure ?: VoiceFailure("Speech playback failed. Try again.")
+        } finally {
+            if (speechQueue === queue) speechQueue = null
         }
     }
 
     override fun stop() {
         onMain {
-            speechQueue.stop()
+            speechQueue?.stop()
         }
     }
 
@@ -195,7 +253,7 @@ class AndroidVoiceOutput(
             activeInit = null
             init?.finished = true
             init?.tts = null
-            speechQueue.stop()
+            speechQueue?.stop()
             activeSynthesis?.let {
                 finishSynthesis(it, cancelEngine = true, cancelContinuation = true)
             }
@@ -373,7 +431,10 @@ class AndroidVoiceOutput(
         }
     }
 
-    private inner class AndroidSpeechChunk(private val text: String) : SpeechChunk {
+    private inner class AndroidSpeechChunk(
+        private val text: String,
+        private val timing: TurnTiming,
+    ) : SpeechChunk {
         private val utteranceId = "voxsmith-tts-${utteranceCounter.incrementAndGet()}"
         private var playback: ReplyPlayback? = null
         private var synthesis: SynthesisOperation? = null
@@ -388,6 +449,7 @@ class AndroidVoiceOutput(
             val checkRoute = beforePlayback
             val reply = ReplyPlayback(
                 attributes = communicationAttributes,
+                onStarted = { timing.mark(TurnTiming.Point.FIRST_PLAY) },
                 beforePlayback = {
                     val continuation = playContinuation
                     if (released || continuation == null || !continuation.isActive) {
@@ -433,6 +495,7 @@ class AndroidVoiceOutput(
                     }
                     val result = try {
                         operation.pending = true
+                        timing.mark(TurnTiming.Point.FIRST_SYNTH)
                         engine.synthesizeToFile(text, params, sink, utteranceId)
                     } catch (_: Exception) {
                         TextToSpeech.ERROR
@@ -447,6 +510,7 @@ class AndroidVoiceOutput(
                 }
                 if (released) throw CancellationException("Speech playback was canceled.")
                 synthesized = true
+                timing.mark(TurnTiming.Point.FIRST_AUDIO)
             } finally {
                 if (synthesis?.finished == true) synthesis = null
             }
@@ -473,6 +537,7 @@ class AndroidVoiceOutput(
                 }
                 reply.start(
                     onCompleted = {
+                        timing.mark(TurnTiming.Point.LAST_PLAY)
                         if (continuation.isActive) {
                             if (playContinuation === continuation) playContinuation = null
                             continuation.resume(Unit)

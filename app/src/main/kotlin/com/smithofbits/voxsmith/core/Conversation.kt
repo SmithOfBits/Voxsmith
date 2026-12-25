@@ -1,23 +1,29 @@
 package com.smithofbits.voxsmith.core
 
+import com.smithofbits.voxsmith.speech.stableSpeechPrefix
 import java.util.UUID
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 
 /**
@@ -31,17 +37,20 @@ class Conversation(
     private val input: VoiceInput,
     private val output: VoiceOutput,
     private val audio: CallAudio,
+    private val previewDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val prepareSpeech: suspend (String) -> String,
 ) {
     private val _state = MutableStateFlow(CallState())
     val state: StateFlow<CallState> = _state.asStateFlow()
+    internal var lastTiming: TurnTiming? = null
     private var current: Session? = null
     private var sequence = 0L
 
-    fun start(sessionId: String, language: String, rate: Float, hasMic: Boolean) {
+    fun start(sessionId: String, language: String, rate: Float, hasMic: Boolean, streaming: Boolean = false) {
         if (current != null) return
         if (!hasMic) { _state.value = CallState(phase = Phase.Error, error = MICROPHONE_REQUIRED); return }
-        val session = Session(sessionId, language, rate, scope.coroutineContext)
+        lastTiming = null
+        val session = Session(sessionId, language, rate, streaming, scope.coroutineContext)
         current = session
         _state.value = CallState(phase = Phase.Connecting, active = true)
         session.sessionScope.launch { runSession(session) }
@@ -77,12 +86,11 @@ class Conversation(
     fun stopSpeaking() {
         val session = current ?: return
         val snapshot = _state.value
-        if (!snapshot.active || snapshot.phase != Phase.Speaking) return
-        session.speakJob?.cancel()
-        session.speakJob = null
-        safely { output.stop() }
-        session.speakSignal?.complete(null)
-        _state.value = snapshot.copy(phase = if (snapshot.muted) Phase.Muted else Phase.Waiting, error = null)
+        val turn = session.turn
+        if (!snapshot.active || !snapshot.canStopSpeaking || turn == null || !isCurrentTurn(session, turn)) return
+        stopLocalSpeech(turn)
+        updateTurn(turn) { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, error = null) }
+        maybeCompleteTurn(turn)
     }
 
     fun reply(request: Request, answer: String) {
@@ -92,7 +100,7 @@ class Conversation(
         val accepted = validateAnswer(request, answer) ?: return
         val replyId = nextId()
         session.replyId = replyId
-        _state.value = snapshot.copy(replying = true, error = null)
+        updateState { it.copy(replying = true, error = null) }
         session.replyJob = session.sessionScope.launch {
             val isCurrent = { current === session && session.replyId == replyId }
             val failure = try {
@@ -106,9 +114,15 @@ class Conversation(
             if (isCurrent()) {
                 session.replyId = 0
                 session.replyJob = null
-                updateState { state ->
-                    if (failure == null) waiting(state)
-                    else state.copy(replying = false, error = safeMessage(failure, REPLY_ERROR))
+                val turn = session.turn?.takeIf { !it.closed }
+                if (failure == null) {
+                    if (turn != null && turn.remoteMode == RemoteMode.ATTENTION) turn.remoteMode = RemoteMode.WAITING
+                    if (turn != null) updateTurn(turn) { waiting(it) }
+                    else updateState { waiting(it).copy(canStopSpeaking = false) }
+                } else {
+                    val message = safeMessage(failure, REPLY_ERROR)
+                    if (turn != null) updateTurn(turn) { it.copy(replying = false, error = message) }
+                    else updateState { it.copy(replying = false, error = message) }
                 }
             }
         }
@@ -179,17 +193,28 @@ class Conversation(
     private suspend fun capture(session: Session): CaptureOutcome {
         val captureId = nextId()
         session.captureId = captureId
+        val timing = TurnTiming()
+        session.captureTiming = timing
         val signal = CompletableDeferred<CaptureOutcome>()
         session.captureSignal = signal
         val job = session.sessionScope.launch {
-            updateState { it.copy(phase = Phase.Listening, error = null) }
+            updateState { it.copy(phase = Phase.Listening, error = null, canStopSpeaking = false) }
             val outcome = if (session.captureId != captureId || _state.value.muted) {
                 CaptureOutcome.Interrupted
             } else {
                 try {
-                    CaptureOutcome.Heard(input.listen(session.language) {
+                    session.awaitingResume?.let { awaiting ->
+                        awaiting.mark(TurnTiming.Point.RESUME)
+                        if (session.awaitingResume === awaiting) session.awaitingResume = null
+                    }
+                    val text = input.listen(session.language) {
+                        timing.mark(TurnTiming.Point.END_SPEECH)
                         scope.launch { onInputEnd(session, captureId) }
-                    })
+                    }
+                    if (current === session && session.captureId == captureId && !session.cleaned) {
+                        timing.mark(TurnTiming.Point.RESULT)
+                    }
+                    CaptureOutcome.Heard(text)
                 } catch (e: CancellationException) {
                     if (currentCoroutineContext().isActive) CaptureOutcome.Failed(e) else CaptureOutcome.Interrupted
                 } catch (t: Throwable) {
@@ -218,9 +243,11 @@ class Conversation(
     }
 
     private fun onInputEnd(session: Session, captureId: Long) {
-        if (current !== session || session.captureId != captureId) return
+        if (current !== session || session.captureId != captureId || session.cleaned) return
         val snapshot = _state.value
-        if (snapshot.active && !snapshot.muted && snapshot.phase == Phase.Listening) _state.value = snapshot.copy(phase = Phase.Transcribing)
+        if (snapshot.active && !snapshot.muted && snapshot.phase == Phase.Listening) {
+            _state.value = snapshot.copy(phase = Phase.Transcribing)
+        }
     }
 
     private suspend fun awaitUnmute(session: Session) {
@@ -231,49 +258,348 @@ class Conversation(
     }
 
     private suspend fun pace(attempt: Int) {
-        updateState { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, error = null) }
+        updateState { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, error = null, canStopSpeaking = false) }
         delay(RETRY_BASE_DELAY_MS * attempt)
     }
 
     private suspend fun runTurn(session: Session, text: String) {
         ensureCurrent(session)
         val promptId = "msg_${UUID.randomUUID()}"
-        updateState {
-            it.copy(phase = Phase.Transcribing, error = null, request = null, replying = false,
-                transcript = bounded(it.transcript + Line(user = true, text = text)))
-        }
-        val finished = try {
-            remote.turn(session.sessionId, promptId, text).first { update ->
-                ensureCurrent(session)
-                if (update is TurnUpdate.Finished) true else { handleTurnUpdate(session, update); false }
-            } as TurnUpdate.Finished
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: NoSuchElementException) {
-            throw CallFailure("The turn ended without a response.")
-        } catch (t: Throwable) {
-            throw CallFailure(safeMessage(t, "Connection lost. Try again."))
-        }
-        ensureCurrent(session)
-        clearPendingReply(session)
-        val reply = finished.text
+        val timing = session.captureTiming ?: TurnTiming().also { session.captureTiming = it }
+        lastTiming = timing
+        val turn = Turn(session, promptId, timing)
+        session.turn = turn
         updateState {
             it.copy(
-                transcript = if (reply.isNotBlank()) bounded(it.transcript + Line(user = false, text = reply)) else it.transcript,
-                phase = Phase.Speaking, request = null, replying = false, error = null,
+                phase = Phase.Transcribing, error = null, request = null, replying = false,
+                transcript = bounded(it.transcript + Line(user = true, text = text)),
+                canStopSpeaking = true,
             )
         }
-        speak(session, reply)
+        startSpeechStream(turn)
+        turn.remoteJob = session.sessionScope.launch { collectRemote(session, turn, text) }
+        try {
+            val failure = turn.result.await()
+            ensureCurrent(session)
+            if (failure != null) throw failure
+        } finally {
+            closeTurn(turn)
+            if (session.turn === turn) session.turn = null
+        }
+        ensureCurrent(session)
+        updateState { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, canStopSpeaking = false) }
+        session.awaitingResume = timing
+        delay(ACOUSTIC_SETTLE_MS)
     }
 
-    private fun handleTurnUpdate(session: Session, update: TurnUpdate) {
-        if (update is TurnUpdate.Finished) return
-        clearPendingReply(session)
-        when (update) {
-            is TurnUpdate.Attention -> updateState { waiting(it).copy(request = update.request) }
-            TurnUpdate.Waiting -> updateState { waiting(it) }
-            TurnUpdate.Reconnecting -> updateState { waiting(it, Phase.Reconnecting) }
-            is TurnUpdate.Finished -> Unit
+    private suspend fun collectRemote(session: Session, turn: Turn, text: String) {
+        try {
+            remote.turn(session.sessionId, turn.promptId, text, session.streaming, turn.timing).collect { update ->
+                if (!isCurrentTurn(session, turn) || turn.remoteDone) return@collect
+                when (update) {
+                    is TurnUpdate.Preview -> handlePreview(turn, update.text)
+                    TurnUpdate.Invalidated -> handleInvalidated(turn)
+                    is TurnUpdate.Finished -> handleFinished(turn, update.text)
+                    is TurnUpdate.Attention -> handleRemote(turn, RemoteMode.ATTENTION, update.request)
+                    TurnUpdate.Waiting -> handleRemote(turn, RemoteMode.WAITING, null)
+                    TurnUpdate.Reconnecting -> handleRemote(turn, RemoteMode.RECONNECTING, null)
+                }
+            }
+            if (!turn.closed && !turn.remoteDone) failTurn(turn, CallFailure("The turn ended without a response."))
+        } catch (t: Throwable) {
+            if (!turn.closed && !turn.remoteDone &&
+                (t !is CancellationException || currentCoroutineContext().isActive)
+            ) {
+                failTurn(turn, CallFailure(safeMessage(t, "Connection lost. Try again.")))
+            }
+        }
+    }
+
+    private fun handleRemote(turn: Turn, mode: RemoteMode, request: Request?) {
+        clearPendingReply(turn.session)
+        turn.remoteMode = mode
+        updateTurn(turn) { state ->
+            when (mode) {
+                RemoteMode.ATTENTION -> waiting(state).copy(request = request)
+                RemoteMode.WAITING -> waiting(state)
+                RemoteMode.RECONNECTING -> waiting(state, Phase.Reconnecting)
+                RemoteMode.INITIAL -> state
+            }
+        }
+    }
+
+    private fun handlePreview(turn: Turn, text: String) {
+        if (!turn.session.streaming || turn.previewsBlocked) return
+        if (text == turn.latestPreviewRaw) return
+        if (text.isNotBlank()) turn.timing.mark(TurnTiming.Point.FIRST_TEXT)
+        val previous = turn.latestPreviewRaw
+        if (previous != null && !text.startsWith(previous)) {
+            if (turn.committedPrefix.isNotEmpty()) {
+                suppressSpeech(turn)
+                return
+            }
+            turn.previewEpoch++
+            turn.targetPrepared = ""
+        }
+        turn.latestPreviewRaw = text
+        turn.previewUpdates.trySend(PreviewInput(text, turn.previewEpoch))
+        ensurePreviewConsumer(turn)
+    }
+
+    private fun handleInvalidated(turn: Turn) {
+        if (!turn.session.streaming || turn.previewsBlocked) return
+        if (turn.committedPrefix.isNotEmpty()) {
+            suppressSpeech(turn)
+        } else {
+            blockPreviews(turn)
+            turn.targetPrepared = ""
+        }
+    }
+
+    private fun previewCurrent(turn: Turn, input: PreviewInput): Boolean {
+        if (!isCurrentTurn(turn.session, turn) || turn.previewsBlocked) return false
+        if (input.epoch != turn.previewEpoch) return false
+        val latest = turn.latestPreviewRaw ?: return false
+        return latest.startsWith(input.text)
+    }
+
+    private fun ensurePreviewConsumer(turn: Turn) {
+        if (turn.previewJob?.isActive == true) return
+        val session = turn.session
+        val job = session.sessionScope.launch(start = CoroutineStart.LAZY) {
+            while (true) {
+                val input = turn.previewUpdates.receiveCatching().getOrNull() ?: break
+                if (!previewCurrent(turn, input)) continue
+                val prepared = try {
+                    withContext(previewDispatcher) { stableSpeechPrefix(input.text) }
+                } catch (e: CancellationException) {
+                    if (!currentCoroutineContext().isActive) return@launch
+                    continue
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (previewCurrent(turn, input)) onPreviewPrepared(turn, prepared)
+            }
+        }
+        turn.previewJob = job
+        job.start()
+    }
+
+    private fun onPreviewPrepared(turn: Turn, prepared: String) {
+        if (prepared.isBlank()) return
+        turn.timing.mark(TurnTiming.Point.FIRST_SEGMENT)
+        val committed = turn.committedPrefix
+        if (prepared.length <= committed.length) {
+            if (!committed.startsWith(prepared)) suppressSpeech(turn)
+            return
+        }
+        if (!prepared.startsWith(committed)) {
+            suppressSpeech(turn)
+            return
+        }
+        turn.targetPrepared = prepared
+        wakeSpeech(turn)
+    }
+
+    private fun handleFinished(turn: Turn, text: String) {
+        if (turn.remoteDone) return
+        turn.remoteDone = true
+        if (text.isNotBlank()) turn.timing.mark(TurnTiming.Point.FIRST_TEXT)
+        turn.timing.mark(TurnTiming.Point.FINAL)
+        blockPreviews(turn)
+        turn.targetPrepared = turn.committedPrefix
+        clearPendingReply(turn.session)
+        val reply = text
+        val withReply = { state: CallState ->
+            if (reply.isNotBlank()) bounded(state.transcript + Line(user = false, text = reply)) else state.transcript
+        }
+        if (turn.speechAborted) {
+            updateTurn(turn) { state -> state.copy(transcript = withReply(state), request = null, replying = false, error = null) }
+            maybeCompleteTurn(turn)
+            return
+        }
+        updateTurn(turn) { state ->
+            state.copy(transcript = withReply(state), phase = Phase.Speaking, request = null, replying = false, error = null)
+        }
+        launchFinalPreparation(turn, reply)
+    }
+
+    private fun launchFinalPreparation(turn: Turn, text: String) {
+        if (turn.finalPrepJob != null || turn.closed) return
+        val session = turn.session
+        turn.finalPrepJob = session.sessionScope.launch {
+            val prepared = try {
+                prepareSpeech(text)
+            } catch (t: Throwable) {
+                if (isCurrentTurn(session, turn) && !turn.speechAborted &&
+                    (t !is CancellationException || currentCoroutineContext().isActive)
+                ) {
+                    failTurn(turn, CallFailure(safeMessage(t, "Couldn't play the response.")))
+                }
+                return@launch
+            }
+            if (!currentCoroutineContext().isActive || !isCurrentTurn(session, turn) || turn.speechAborted) return@launch
+            onFinalPrepared(turn, prepared)
+        }
+    }
+
+    private fun onFinalPrepared(turn: Turn, prepared: String) {
+        if (prepared.isNotBlank()) turn.timing.mark(TurnTiming.Point.FIRST_SEGMENT)
+        if (!prepared.startsWith(turn.committedPrefix)) {
+            suppressSpeech(turn)
+            return
+        }
+        turn.targetPrepared = prepared
+        turn.terminal = true
+        wakeSpeech(turn)
+    }
+
+    private fun startSpeechStream(turn: Turn) {
+        if (turn.speakJob != null || turn.closed) return
+        val session = turn.session
+        val job = session.sessionScope.launch(start = CoroutineStart.LAZY) {
+            var failure: Throwable? = null
+            try {
+                output.speakStream(
+                    timing = turn.timing,
+                    onBusy = { busy -> onSpeechBusy(turn, busy) },
+                    next = { nextSpeech(turn) },
+                )
+            } catch (t: Throwable) {
+                if (t !is CancellationException || currentCoroutineContext().isActive) failure = t
+            }
+            val self = currentCoroutineContext()[Job]
+            if (turn.speakJob !== self) return@launch
+            turn.speakJob = null
+            if (failure != null) {
+                if (isCurrentTurn(session, turn) && !turn.speechAborted) {
+                    failTurn(turn, CallFailure(safeMessage(failure, "Couldn't play the response.")))
+                }
+            } else if (isCurrentTurn(session, turn) && !turn.speechAborted) {
+                onSpeechStreamEnded(turn)
+            }
+        }
+        turn.speakJob = job
+        job.start()
+    }
+
+    private suspend fun nextSpeech(turn: Turn): String? {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (turn.closed || turn.speechAborted) throw CancellationException("Speech was canceled.")
+            val committed = turn.committedPrefix
+            val target = turn.targetPrepared
+            if (target.length > committed.length && target.startsWith(committed)) {
+                val suffix = target.substring(committed.length)
+                if (suffix.isNotBlank() || turn.terminal) {
+                    turn.committedPrefix = target
+                    updateTurn(turn) { it.copy(phase = Phase.Speaking) }
+                    return suffix
+                }
+            }
+            if (turn.terminal) return null
+            turn.speechWake.receive()
+        }
+    }
+
+    private fun wakeSpeech(turn: Turn) {
+        turn.speechWake.trySend(Unit)
+    }
+
+    private fun onSpeechBusy(turn: Turn, busy: Boolean) {
+        if (!isCurrentTurn(turn.session, turn) || turn.speechAborted || turn.speechFinished) return
+        if (busy) updateTurn(turn) { it.copy(phase = Phase.Speaking) }
+        else if (!turn.remoteDone) updateTurn(turn) { it.copy(phase = gapPhase(turn, it)) }
+    }
+
+    private fun onSpeechStreamEnded(turn: Turn) {
+        if (!turn.terminal) {
+            failTurn(turn, CallFailure("Couldn't play the response."))
+            return
+        }
+        turn.speechFinished = true
+        updateTurn(turn) { it }
+        maybeCompleteTurn(turn)
+    }
+
+    private fun stopLocalSpeech(turn: Turn) {
+        if (turn.speechAborted) return
+        turn.speechAborted = true
+        turn.finalPrepJob?.cancel()
+        turn.finalPrepJob = null
+        abortLocalSpeech(turn)
+    }
+
+    private fun suppressSpeech(turn: Turn) {
+        if (turn.speechAborted) return
+        turn.speechAborted = true
+        abortLocalSpeech(turn)
+        updateTurn(turn) { it.copy(phase = gapPhase(turn, it)) }
+        maybeCompleteTurn(turn)
+    }
+
+    private fun abortLocalSpeech(turn: Turn) {
+        turn.speechFinished = true
+        blockPreviews(turn)
+        cancelSpeechJob(turn)
+        turn.targetPrepared = ""
+        safely { output.stop() }
+    }
+
+    private fun cancelSpeechJob(turn: Turn) {
+        val job = turn.speakJob
+        turn.speakJob = null
+        job?.cancel()
+    }
+
+    private fun blockPreviews(turn: Turn) {
+        if (turn.previewsBlocked) return
+        turn.previewsBlocked = true
+        turn.latestPreviewRaw = null
+        turn.previewUpdates.cancel()
+        turn.previewJob?.cancel()
+        turn.previewJob = null
+    }
+
+    private fun failTurn(turn: Turn, error: CallFailure) {
+        if (!turn.closed) turn.result.complete(error)
+    }
+
+    private fun maybeCompleteTurn(turn: Turn) {
+        if (!turn.closed && turn.remoteDone && turn.speechFinished) {
+            turn.result.complete(null)
+        }
+    }
+
+    private fun closeTurn(turn: Turn) {
+        if (turn.closed) return
+        turn.closed = true
+        blockPreviews(turn)
+        turn.finalPrepJob?.cancel()
+        turn.finalPrepJob = null
+        turn.remoteJob?.cancel()
+        turn.remoteJob = null
+        cancelSpeechJob(turn)
+    }
+
+    private fun isCurrentTurn(session: Session, turn: Turn): Boolean =
+        current === session && !session.cleaned && session.job.isActive && session.turn === turn && !turn.closed
+
+    private fun canStopSpeaking(turn: Turn): Boolean =
+        !turn.closed && !turn.speechAborted && (!turn.remoteDone || !turn.speechFinished)
+
+    private fun gapPhase(turn: Turn, state: CallState): Phase = when {
+        turn.remoteMode == RemoteMode.RECONNECTING -> Phase.Reconnecting
+        state.muted -> Phase.Muted
+        turn.committedPrefix.isNotEmpty() || turn.remoteMode != RemoteMode.INITIAL -> Phase.Waiting
+        else -> Phase.Transcribing
+    }
+
+    private fun updateTurn(turn: Turn, transform: (CallState) -> CallState) {
+        val session = turn.session
+        if (current !== session || session.turn !== turn || turn.closed) return
+        _state.update { state ->
+            if (!state.active) state else transform(state).copy(canStopSpeaking = canStopSpeaking(turn))
         }
     }
 
@@ -281,31 +607,6 @@ class Conversation(
         session.replyId = 0
         session.replyJob?.cancel()
         session.replyJob = null
-    }
-
-    private suspend fun speak(session: Session, text: String) {
-        val signal = CompletableDeferred<Throwable?>()
-        session.speakSignal = signal
-        val job = session.sessionScope.launch {
-            val failure = try {
-                val speech = prepareSpeech(text)
-                currentCoroutineContext().ensureActive()
-                if (speech.isNotBlank()) output.speak(speech)
-                null
-            } catch (e: CancellationException) {
-                if (currentCoroutineContext().isActive) e else null
-            } catch (t: Throwable) {
-                t
-            }
-            signal.complete(failure)
-        }
-        session.speakJob = job
-        val failure = signal.await()
-        if (session.speakSignal === signal) session.speakSignal = null
-        if (session.speakJob === job) session.speakJob = null
-        if (failure != null) throw CallFailure(safeMessage(failure, "Couldn't play the response."))
-        updateState { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting) }
-        delay(ACOUSTIC_SETTLE_MS)
     }
 
     private fun finishError(session: Session, message: String) {
@@ -320,6 +621,8 @@ class Conversation(
         session.cleaned = true
         session.captureId = 0
         session.replyId = 0
+        session.turn?.let { closeTurn(it) }
+        session.turn = null
         session.job.cancel()
         safely { input.stop() }
         safely { output.stop() }
@@ -362,7 +665,17 @@ class Conversation(
         try { block() } catch (_: Exception) {}
     }
 
-    private class Session(val sessionId: String, val language: String, val rate: Float, parent: CoroutineContext) {
+    private enum class RemoteMode { INITIAL, WAITING, RECONNECTING, ATTENTION }
+
+    private data class PreviewInput(val text: String, val epoch: Long)
+
+    private class Session(
+        val sessionId: String,
+        val language: String,
+        val rate: Float,
+        val streaming: Boolean,
+        parent: CoroutineContext,
+    ) {
         val job = SupervisorJob(parent[Job])
         val sessionScope = CoroutineScope(parent + job)
         var acquired = false
@@ -371,11 +684,37 @@ class Conversation(
         var captureId = 0L
         var captureJob: Job? = null
         var captureSignal: CompletableDeferred<CaptureOutcome>? = null
-        var speakJob: Job? = null
-        var speakSignal: CompletableDeferred<Throwable?>? = null
+        var captureTiming: TurnTiming? = null
+        var awaitingResume: TurnTiming? = null
+        var turn: Turn? = null
         var replyId = 0L
         var replyJob: Job? = null
         var unmuteSignal: CompletableDeferred<Unit>? = null
+    }
+
+    private class Turn(
+        val session: Session,
+        val promptId: String,
+        val timing: TurnTiming,
+    ) {
+        val result = CompletableDeferred<CallFailure?>()
+        val previewUpdates = Channel<PreviewInput>(Channel.CONFLATED)
+        val speechWake = Channel<Unit>(Channel.CONFLATED)
+        var remoteJob: Job? = null
+        var previewJob: Job? = null
+        var finalPrepJob: Job? = null
+        var speakJob: Job? = null
+        var remoteMode = RemoteMode.INITIAL
+        var previewEpoch = 0L
+        var latestPreviewRaw: String? = null
+        var previewsBlocked = false
+        var targetPrepared = ""
+        var committedPrefix = ""
+        var terminal = false
+        var remoteDone = false
+        var speechAborted = false
+        var speechFinished = false
+        var closed = false
     }
 
     private sealed interface CaptureOutcome {
