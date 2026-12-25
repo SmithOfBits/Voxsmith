@@ -1,5 +1,7 @@
 package com.smithofbits.voxsmith.network
 
+import com.smithofbits.voxsmith.core.PlaybackReason
+import com.smithofbits.voxsmith.core.TurnTiming
 import com.smithofbits.voxsmith.core.TurnUpdate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -195,7 +197,8 @@ class PreviewPolicyTest {
 
     @Test
     fun eligibilityParserRequiresLiveSourceEmptyToolsAndExactSession() {
-        fun ok(json: String, session: String = "ses_1") = parseStreamingEligibility(json.toByteArray(), session)
+        fun ok(json: String, session: String = "ses_1") =
+            classifyStreamingEligibility(json.toByteArray(), session) == StreamingUsageCheck.ELIGIBLE
         assertTrue(ok("""{"data":{"sessionID":"ses_1","prompt":{"source":"live","tools":[]}}}"""))
         assertFalse(ok("""{"data":{"sessionID":"ses_1","prompt":{"source":"live","tools":[]}}}""", "ses_2"))
         assertFalse(ok("""{"data":{"sessionID":"ses_1","prompt":{"source":"estimated","tools":[]}}}"""))
@@ -205,5 +208,121 @@ class PreviewPolicyTest {
         assertFalse(ok("""{"data":{"sessionID":"""))
         assertFalse(ok("""{"data":{}}"""))
         assertFalse(ok("not json"))
+    }
+
+    @Test
+    fun eligibilityClassificationSeparatesAvailableToolsFromUnavailableChecks() {
+        fun check(json: String, session: String = "ses_1") =
+            classifyStreamingEligibility(json.toByteArray(), session)
+        assertEquals(
+            StreamingUsageCheck.ELIGIBLE,
+            check("""{"data":{"sessionID":"ses_1","prompt":{"source":"live","tools":[]}}}"""),
+        )
+        assertEquals(
+            StreamingUsageCheck.TOOLS_AVAILABLE,
+            check("""{"data":{"sessionID":"ses_1","prompt":{"source":"live","tools":[{"label":"bash"}]}}}"""),
+        )
+        assertEquals(
+            StreamingUsageCheck.CHECK_UNAVAILABLE,
+            check("""{"data":{"sessionID":"ses_1","prompt":{"source":"live","tools":[{"label":"bash"}]}}}""", "ses_2"),
+        )
+        assertEquals(
+            StreamingUsageCheck.CHECK_UNAVAILABLE,
+            check("""{"data":{"sessionID":"ses_1","prompt":{"source":"estimated","tools":[{"label":"bash"}]}}}"""),
+        )
+        assertEquals(
+            StreamingUsageCheck.CHECK_UNAVAILABLE,
+            check("""{"data":{"sessionID":"ses_1","prompt":{"source":"live"}}}"""),
+        )
+        assertEquals(StreamingUsageCheck.CHECK_UNAVAILABLE, check("not json"))
+    }
+
+    @Test
+    fun toolEvidenceRequiresRunningCompletedOrFailedRan() {
+        fun executed(content: String, finish: String? = null): Boolean =
+            messages(assistant(content = content, finish = finish)).single().toolExecuted
+
+        assertTrue(
+            executed(
+                """[{"type":"tool","id":"t","name":"bash","state":{"status":"running","input":{"cmd":"ls"},"metadata":{}}}]""",
+            ),
+        )
+        assertTrue(
+            executed(
+                """[{"type":"tool","id":"t","name":"bash","state":{"status":"completed","input":{},"content":[{"type":"text","text":"out"}]}}]""",
+            ),
+        )
+        assertTrue(
+            executed(
+                """[{"type":"tool","id":"t","name":"bash","time":{"created":1,"ran":2,"completed":3},"state":{"status":"error","input":{},"error":{"type":"provider","message":"x"}}}]""",
+            ),
+        )
+        assertFalse(
+            executed(
+                """[{"type":"tool","id":"t","name":"bash","state":{"status":"error","input":{},"error":{"type":"provider","message":"x"}}}]""",
+            ),
+        )
+        assertFalse(
+            executed("""[{"type":"tool","id":"t","name":"bash","state":{"status":"streaming","input":"{\"cmd\":"}}]"""),
+        )
+        assertFalse(
+            executed("""[{"type":"tool","id":"t","name":"bash","state":{"status":"streaming","input":""},"time":{"ran":2}}]"""),
+        )
+        assertFalse(executed("""[{"type":"tool","id":"t","name":"bash","state":"broken","time":"broken"}]"""))
+        assertFalse(
+            executed("""[{"type":"tool","id":"t","name":"bash","state":{"status":"error"},"time":{"ran":"not-number"}}]"""),
+        )
+        assertFalse(executed("""[{"type":"text","text":"Done"}]""", finish = "tool-calls"))
+        assertTrue(
+            executed(
+                """[{"type":"text","text":"Let me look."},{"type":"tool","id":"t","name":"bash","state":{"status":"running","input":{}}}]""",
+            ),
+        )
+    }
+
+    @Test
+    fun toolExecutionHelperRequiresAnchoredHistoryBeforeIdle() {
+        val tool = assistant(content = """[{"type":"tool","id":"t","name":"bash","state":{"status":"running","input":{}}}]""")
+        assertTrue(hasExecutedToolBeforeIdle(messages("$tool,${user()}"), "msg_prompt_1"))
+        assertTrue(hasExecutedToolBeforeIdle(messages("${idle()},$tool,${user()}"), "msg_prompt_1"))
+        assertFalse(hasExecutedToolBeforeIdle(messages("$tool,${idle()},${user()}"), "msg_prompt_1"))
+        assertFalse(hasExecutedToolBeforeIdle(messages("$tool,${user("msg_other")},${user()}"), "msg_prompt_1"))
+        assertFalse(hasExecutedToolBeforeIdle(messages("$tool,${user()}"), "msg_other"))
+        assertFalse(hasExecutedToolBeforeIdle(messages("$tool,${user()},${user()}"), "msg_prompt_1"))
+    }
+
+    @Test
+    fun policyReportsAmbiguousConflictAndIncrementalText() {
+        val ambiguousTiming = TurnTiming().also { it.beginDiagnostics(true) }
+        val ambiguous = PreviewPolicy(ambiguousTiming)
+        assertNull(ambiguous.onSnapshot(textSnap("Hel")))
+        assertTrue(ambiguousTiming.diagnostics.value?.incrementalText == true)
+        assertEquals(TurnUpdate.Preview("Hel"), ambiguous.onSnapshot(textSnap("Hel")))
+        assertEquals(TurnUpdate.Invalidated, ambiguous.onSnapshot(PreviewSnapshot.Invalid))
+        assertEquals(PlaybackReason.AMBIGUOUS, ambiguousTiming.diagnostics.value?.reason)
+
+        val conflictTiming = TurnTiming().also { it.beginDiagnostics(true) }
+        val conflict = PreviewPolicy(conflictTiming)
+        assertNull(conflict.onSnapshot(textSnap("Hel")))
+        assertEquals(TurnUpdate.Preview("Hel"), conflict.onSnapshot(textSnap("Hel")))
+        assertEquals(TurnUpdate.Invalidated, conflict.onSnapshot(textSnap("Different")))
+        assertEquals(PlaybackReason.CONFLICT, conflictTiming.diagnostics.value?.reason)
+
+        val finalConflictTiming = TurnTiming().also { it.beginDiagnostics(true) }
+        val finalConflict = PreviewPolicy(finalConflictTiming)
+        assertNull(finalConflict.onSnapshot(textSnap("Hel")))
+        assertEquals(TurnUpdate.Preview("Hel"), finalConflict.onSnapshot(textSnap("Hel")))
+        assertEquals(TurnUpdate.Invalidated, finalConflict.onFinal(false))
+        assertEquals(PlaybackReason.CONFLICT, finalConflictTiming.diagnostics.value?.reason)
+
+        val finishedTiming = TurnTiming().also { it.beginDiagnostics(true) }
+        val finished = PreviewPolicy(finishedTiming)
+        assertNull(finished.onSnapshot(PreviewSnapshot.FinishedMessage("msg_a", "Done")))
+        assertFalse(finishedTiming.diagnostics.value?.incrementalText == true)
+
+        val whitespaceTiming = TurnTiming().also { it.beginDiagnostics(true) }
+        val whitespace = PreviewPolicy(whitespaceTiming)
+        assertNull(whitespace.onSnapshot(textSnap("  ")))
+        assertFalse(whitespaceTiming.diagnostics.value?.incrementalText == true)
     }
 }

@@ -238,6 +238,45 @@ private suspend fun runTimedCase(
         assertTrue("Playback must finish before listening resumes.", resume > lastPlay)
         assertTrue("Listening resume must wait for acoustic settle.", resume - lastPlay >= 200_000_000L)
         assertTrue(audio.acquired && !audio.released)
+
+        val diagnostics = conversation.state.value.diagnostics
+            ?: throw AssertionError("Missing turn diagnostics.")
+        assertEquals(streaming, diagnostics.enabled)
+        assertFalse("Completed turn is not a manual stop.", diagnostics.stopped)
+        assertTrue("Turn diagnostics must finish after drain.", diagnostics.finished)
+        assertTrue("Turn diagnostics must record FINAL settlement.", diagnostics.settled)
+        assertNotNull("Missing first text diagnostic.", diagnostics.firstTextMs)
+        assertNotNull("Missing first play diagnostic.", diagnostics.firstPlayMs)
+        assertNotNull("Missing final diagnostic.", diagnostics.finalMs)
+        assertTrue("Diagnostics must count completed audio chunks.", diagnostics.chunksPlayed > 0)
+        assertEquals("Diagnostic chunk count must match played chunks.", output.played.size, diagnostics.chunksPlayed)
+        if (streaming && denyTools) {
+            assertEquals(Eligibility.ELIGIBLE, diagnostics.eligibility)
+            assertEquals(PlaybackMode.STREAMING, diagnostics.mode)
+            assertNull("Successful streaming must not report a fallback reason.", diagnostics.reason)
+            assertTrue("Partial preview text must be recorded.", diagnostics.incrementalText)
+            assertFalse("Tool-free turn must not report tool execution.", diagnostics.toolExecution)
+            assertTrue("Eligible early playback must precede final.", diagnostics.firstPlayMs!! < diagnostics.finalMs!!)
+        } else if (!streaming) {
+            assertEquals(Eligibility.NOT_CHECKED, diagnostics.eligibility)
+            assertEquals(PlaybackMode.SETTLED, diagnostics.mode)
+            assertEquals(PlaybackReason.DISABLED, diagnostics.reason)
+            assertEquals("Tool execution evidence must come from history.", toolStep, diagnostics.toolExecution)
+            assertTrue("Settled playback must start after final.", diagnostics.firstPlayMs!! >= diagnostics.finalMs!!)
+        } else if (toolStep) {
+            assertEquals(Eligibility.INELIGIBLE, diagnostics.eligibility)
+            assertEquals(PlaybackMode.SETTLED, diagnostics.mode)
+            assertEquals(PlaybackReason.TOOLS_AVAILABLE, diagnostics.reason)
+            assertTrue("Tool execution evidence must come from history.", diagnostics.toolExecution)
+            assertTrue("Settled playback must start after final.", diagnostics.firstPlayMs!! >= diagnostics.finalMs!!)
+        } else {
+            assertEquals(Eligibility.INELIGIBLE, diagnostics.eligibility)
+            assertEquals(PlaybackMode.SETTLED, diagnostics.mode)
+            assertEquals(PlaybackReason.TOOLS_AVAILABLE, diagnostics.reason)
+            assertFalse("Tool availability alone is not execution evidence.", diagnostics.toolExecution)
+            assertTrue("Settled playback must start after final.", diagnostics.firstPlayMs!! >= diagnostics.finalMs!!)
+        }
+
         conversation.end()
         conversation.state.await(5_000L, "conversation cleanup") { !it.active && it.phase == Phase.Ready }
         assertTrue(output.closed && audio.released)

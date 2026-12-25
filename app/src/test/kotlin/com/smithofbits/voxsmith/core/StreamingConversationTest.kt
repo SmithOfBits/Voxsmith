@@ -18,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -383,5 +384,176 @@ class StreamingConversationTest {
         assertEquals(Phase.Ready, f.state.phase)
         assertTrue(turn.cancelled.isCompleted)
         assertEquals(1 to 1, f.fake.releaseCalls to f.fake.closeCalls)
+    }
+
+    @Test fun diagnosticsPersistThroughListeningMuteAndEmptyCapturesUntilNextAcceptedTurn() = streamingTest { f ->
+        val first = submit(f, "First")
+        first.send(TurnUpdate.Preview("Alpha one. Beta two. Gamma")); pump()
+        first.send(TurnUpdate.Finished("Alpha one. Beta two. Gamma three.")); pump()
+        settleToListening(f)
+        val completed = requireNotNull(f.state.diagnostics)
+        assertTrue(completed.enabled)
+        assertTrue(completed.incrementalText)
+        assertTrue(completed.settled)
+        assertTrue(completed.finished)
+        assertEquals(completed, f.state.diagnostics)
+
+        assertTrue(f.fake.prompts.trySend("   ").isSuccess); pump()
+        assertEquals(Phase.Waiting, f.state.phase)
+        assertEquals(completed, f.state.diagnostics)
+        advanceTimeBy(Conversation.RETRY_BASE_DELAY_MS - 1); pump()
+        assertEquals(completed, f.state.diagnostics)
+        advanceTimeBy(1); advanceUntilIdle()
+        assertEquals(Phase.Listening, f.state.phase)
+        assertEquals(completed, f.state.diagnostics)
+
+        f.conversation.toggleMute(); pump()
+        assertEquals(Phase.Muted, f.state.phase)
+        assertEquals(completed, f.state.diagnostics)
+        f.conversation.toggleMute(); pump()
+        assertEquals(Phase.Listening, f.state.phase)
+        assertEquals(completed, f.state.diagnostics)
+
+        val second = submit(f, "Second"); pump()
+        val fresh = requireNotNull(f.state.diagnostics)
+        assertNotEquals(completed, fresh)
+        assertTrue(fresh.enabled)
+        assertFalse(fresh.settled)
+        assertFalse(fresh.finished)
+        assertNull(fresh.firstPlayMs)
+        assertEquals(0, fresh.chunksPlayed)
+        second.send(TurnUpdate.Finished("Second reply.")); pump()
+        settleToListening(f)
+        assertTrue(requireNotNull(f.state.diagnostics).finished)
+    }
+
+    @Test fun partialPreviewRegressionReportsConflictFallback() = streamingTest { f ->
+        val turn = submit(f)
+        val raw = "Alpha one. Beta two. Gamma"
+        val prefix = stableSpeechPrefix(raw)
+        assertTrue(prefix.isNotEmpty())
+        turn.send(TurnUpdate.Preview(raw)); pump()
+        assertEquals(prefix, said(f))
+        turn.send(TurnUpdate.Preview("Alpha one. Beta")); pump()
+        assertEquals(PlaybackReason.CONFLICT, requireNotNull(f.state.diagnostics).reason)
+        assertEquals(prefix, said(f))
+    }
+
+    @Test fun invalidationAfterCommittedPreviewReportsConflictFallback() = streamingTest { f ->
+        val turn = submit(f)
+        val raw = "Alpha one. Beta two. Gamma"
+        val prefix = stableSpeechPrefix(raw)
+        assertTrue(prefix.isNotEmpty())
+        turn.send(TurnUpdate.Preview(raw)); pump()
+        assertEquals(prefix, said(f))
+        turn.send(TurnUpdate.Invalidated); pump()
+        assertEquals(PlaybackReason.CONFLICT, requireNotNull(f.state.diagnostics).reason)
+        assertEquals(prefix, said(f))
+    }
+
+    @Test fun heldEmptyPreviewReportsNoStableTextWhenFinished() = streamingTest { f ->
+        val turn = submit(f)
+        val blank = "```kotlin\nval hidden = 42\n```"
+        assertEquals("", stableSpeechPrefix(blank))
+        turn.send(TurnUpdate.Preview(blank)); pump()
+        assertTrue(f.fake.spoken.isEmpty())
+        val preview = requireNotNull(f.state.diagnostics)
+        assertTrue(preview.incrementalText)
+        assertNull(preview.reason)
+        turn.send(TurnUpdate.Finished("Fresh final reply.")); pump()
+        settleToListening(f)
+        val done = requireNotNull(f.state.diagnostics)
+        assertEquals(PlaybackReason.NO_STABLE_TEXT, done.reason)
+        assertTrue(done.finished)
+        assertTrue(done.settled)
+        assertTrue(done.incrementalText)
+        assertFalse(done.stopped)
+    }
+
+    @Test fun conflictingFinalReportsConflictFallback() = streamingTest { f ->
+        val turn = submit(f)
+        val raw = "Alpha one. Beta two. Gamma"
+        turn.send(TurnUpdate.Preview(raw)); pump()
+        val prefix = stableSpeechPrefix(raw)
+        assertEquals(prefix, said(f))
+        turn.send(TurnUpdate.Finished("Completely different final reply.")); pump()
+        assertEquals(PlaybackReason.CONFLICT, requireNotNull(f.state.diagnostics).reason)
+        settleToListening(f)
+        val done = requireNotNull(f.state.diagnostics)
+        assertEquals(PlaybackReason.CONFLICT, done.reason)
+        assertTrue(done.settled)
+        assertTrue(done.finished)
+    }
+
+    @Test fun reconnectReportsReconnectFallback() = streamingTest { f ->
+        val turn = submit(f)
+        turn.send(TurnUpdate.Reconnecting); pump()
+        assertEquals(PlaybackReason.RECONNECT, requireNotNull(f.state.diagnostics).reason)
+        assertEquals(Phase.Reconnecting, f.state.phase)
+    }
+
+    @Test fun stopDiagnosticPersistsAndLateUpdatesDoNotRestoreIt() = streamingTest { f ->
+        f.fake.autoSpeak = false
+        val turn = submit(f)
+        val raw = "Alpha one. Beta two. Gamma"
+        turn.send(TurnUpdate.Preview(raw)); pump()
+        assertEquals(stableSpeechPrefix(raw), said(f))
+        f.conversation.stopSpeaking(); pump()
+        assertTrue(requireNotNull(f.state.diagnostics).stopped)
+        turn.send(TurnUpdate.Preview("Alpha one. Beta two. Gamma three. Delta"))
+        turn.send(TurnUpdate.Finished("Alpha one. Beta two. Gamma three. Delta four.")); pump()
+        assertTrue(requireNotNull(f.state.diagnostics).stopped)
+        f.fake.release(0); pump()
+        settleToListening(f)
+        val stopped = requireNotNull(f.state.diagnostics)
+        assertTrue(stopped.stopped)
+        assertTrue(stopped.settled)
+        assertTrue(stopped.finished)
+        assertTrue(stopped.incrementalText)
+    }
+
+    @Test fun stopWithStreamingDisabledRecordsStoppedWithDisabledReason() = streamingTest(streaming = false) { f ->
+        val turn = submit(f)
+        f.conversation.stopSpeaking(); pump()
+        val stopped = requireNotNull(f.state.diagnostics)
+        assertTrue(stopped.stopped)
+        assertFalse(stopped.enabled)
+        assertEquals(PlaybackReason.DISABLED, stopped.reason)
+        turn.send(TurnUpdate.Finished("Final reply.")); pump()
+        settleToListening(f)
+        val done = requireNotNull(f.state.diagnostics)
+        assertTrue(done.stopped)
+        assertEquals(PlaybackReason.DISABLED, done.reason)
+        assertTrue(done.finished)
+    }
+
+    @Test fun lateUpdatesAfterEndDoNotRestoreDiagnostics() = streamingTest { f ->
+        val turn = submit(f)
+        turn.send(TurnUpdate.Preview("Alpha one. Beta two. Gamma")); pump()
+        assertNotNull(f.state.diagnostics)
+        f.conversation.end()
+        assertNull(f.state.diagnostics)
+        advanceUntilIdle()
+        turn.send(TurnUpdate.Preview("Late one. Late two. Tail"))
+        turn.send(TurnUpdate.Invalidated)
+        turn.send(TurnUpdate.Reconnecting)
+        turn.send(TurnUpdate.Finished("Late final."))
+        pump()
+        assertEquals(Phase.Ready, f.state.phase)
+        assertNull(f.state.diagnostics)
+        assertTrue(f.state.transcript.isEmpty())
+    }
+
+    @Test fun diagnosticsCarryNoPromptReplyOrSecretText() = streamingTest { f ->
+        val prompt = "private prompt token-123"
+        val turn = submit(f, prompt)
+        val raw = "Alpha one. Beta two. Gamma"
+        turn.send(TurnUpdate.Preview(raw)); pump()
+        turn.send(TurnUpdate.Finished("Alpha one. Beta two. Gamma three. private final token-456.")); pump()
+        settleToListening(f)
+        val rendered = requireNotNull(f.state.diagnostics).toString()
+        for (sensitive in listOf("private prompt", "token-123", "private final", "token-456", "Alpha one", "Beta two")) {
+            assertFalse("Diagnostics leaked sensitive text: $sensitive", rendered.contains(sensitive))
+        }
     }
 }

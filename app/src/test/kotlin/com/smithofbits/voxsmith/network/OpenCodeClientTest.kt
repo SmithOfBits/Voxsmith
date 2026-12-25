@@ -1,5 +1,6 @@
 package com.smithofbits.voxsmith.network
 
+import com.smithofbits.voxsmith.core.PlaybackReason
 import com.smithofbits.voxsmith.core.Request
 import com.smithofbits.voxsmith.core.RequestKind
 import com.smithofbits.voxsmith.core.TurnTiming
@@ -144,6 +145,13 @@ class OpenCodeClientTest {
         val expectContext: Boolean,
     )
 
+    private class ProbeDiagnosticsCase(
+        val label: String,
+        val info: (() -> MockResponse)? = null,
+        val usage: (() -> MockResponse)? = null,
+        val expected: PlaybackReason,
+    )
+
     private class FinalCase(
         val label: String,
         val history: () -> MockResponse,
@@ -224,6 +232,9 @@ class OpenCodeClientTest {
             else -> json("{}", 404)
         }
     }
+
+    private fun diagnosticsTiming(enabled: Boolean = true): TurnTiming =
+        TurnTiming().also { it.beginDiagnostics(enabled) }
 
     private fun CoroutineScope.launchTurn(
         updates: CopyOnWriteArrayList<TurnUpdate>,
@@ -1367,7 +1378,7 @@ class OpenCodeClientTest {
         val updates = CopyOnWriteArrayList<TurnUpdate>()
         val finalReady = AtomicBoolean(false)
         val previewCalls = AtomicInteger(0)
-        val timing = TurnTiming()
+        val timing = diagnosticsTiming()
         val dispatcher = installStreaming(
             event = { heldSse(held) },
             history = { if (finalReady.get()) finalPage("Hello world") else messagePage(userMsg()) },
@@ -1385,6 +1396,10 @@ class OpenCodeClientTest {
         try {
             val job = launchTurn(updates, timing = timing)
             waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Hello world" } }
+            assertTrue(timing.diagnostics.value?.enabled == true)
+            assertTrue(timing.diagnostics.value?.incrementalText == true)
+            assertFalse(timing.diagnostics.value?.toolExecution == true)
+            assertNull(timing.diagnostics.value?.reason)
             finalReady.set(true)
             held.close()
             waitUntil { updates.any { it is TurnUpdate.Finished } }
@@ -1495,6 +1510,7 @@ class OpenCodeClientTest {
         val updates = CopyOnWriteArrayList<TurnUpdate>()
         val finalReady = AtomicBoolean(false)
         val pendingMode = AtomicBoolean(false)
+        val timing = diagnosticsTiming()
         installStreaming(
             event = { if (sseCalls.incrementAndGet() == 1) heldSse(first) else heldSse(second) },
             preview = { previewPage("Hello") },
@@ -1510,7 +1526,7 @@ class OpenCodeClientTest {
             },
         )
         try {
-            val job = launchTurn(updates)
+            val job = launchTurn(updates, timing = timing)
             waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Hello" } }
             pendingMode.set(true)
             first.close()
@@ -1519,6 +1535,7 @@ class OpenCodeClientTest {
             val invalidatedIndex = updates.indexOfFirst { it is TurnUpdate.Invalidated }
             val attentionIndex = updates.indexOfFirst { it is TurnUpdate.Attention }
             assertTrue(invalidatedIndex >= 0 && attentionIndex > invalidatedIndex)
+            assertEquals(PlaybackReason.PENDING_REQUEST, timing.diagnostics.value?.reason)
             assertTrue(updates.take(invalidatedIndex).any { it is TurnUpdate.Preview && it.text == "Hello" })
             assertTrue(updates.drop(invalidatedIndex + 1).none { it is TurnUpdate.Preview })
             assertEquals("perm_1", updates.filterIsInstance<TurnUpdate.Attention>().single().request.id)
@@ -1530,6 +1547,7 @@ class OpenCodeClientTest {
             assertEquals("Done.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
             assertEquals(1, updates.count { it is TurnUpdate.Invalidated })
             assertEquals(1, updates.count { it is TurnUpdate.Finished })
+            assertEquals(PlaybackReason.PENDING_REQUEST, timing.diagnostics.value?.reason)
         } finally {
             first.close()
             second.close()
@@ -1735,6 +1753,7 @@ class OpenCodeClientTest {
         val finalReady = AtomicBoolean(false)
         val previewCalls = AtomicInteger(0)
         val toolContent = """[{"type":"text","text":"Let me check."},{"type":"tool","id":"t1","name":"bash","state":{"status":"running","input":{},"metadata":{}}}]"""
+        val timing = diagnosticsTiming()
         installStreaming(
             event = { heldSse(held) },
             preview = {
@@ -1753,11 +1772,13 @@ class OpenCodeClientTest {
             },
         )
         try {
-            val job = launchTurn(updates)
+            val job = launchTurn(updates, timing = timing)
             waitUntil { updates.any { it is TurnUpdate.Invalidated } }
             val invalidatedIndex = updates.indexOfFirst { it is TurnUpdate.Invalidated }
             assertTrue(updates.take(invalidatedIndex).any { it is TurnUpdate.Preview && it.text == "Let me check." })
             assertTrue(updates.drop(invalidatedIndex).none { it is TurnUpdate.Preview })
+            assertEquals(PlaybackReason.AMBIGUOUS, timing.diagnostics.value?.reason)
+            assertTrue(timing.diagnostics.value?.toolExecution == true)
             finalReady.set(true)
             held.close()
             waitUntil { updates.any { it is TurnUpdate.Finished } }
@@ -1765,6 +1786,8 @@ class OpenCodeClientTest {
             assertEquals("Done.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
             assertEquals(1, updates.count { it is TurnUpdate.Invalidated })
             assertEquals(1, updates.count { it is TurnUpdate.Finished })
+            assertEquals(PlaybackReason.AMBIGUOUS, timing.diagnostics.value?.reason)
+            assertTrue(timing.diagnostics.value?.toolExecution == true)
         } finally {
             held.close()
         }
@@ -1778,16 +1801,18 @@ class OpenCodeClientTest {
         val updates = CopyOnWriteArrayList<TurnUpdate>()
         val finalReady = AtomicBoolean(false)
         val previewCalls = AtomicInteger(0)
+        val timing = diagnosticsTiming()
         installStreaming(
             event = { if (sseCalls.incrementAndGet() == 1) heldSse(first) else heldSse(second) },
             preview = { previewCalls.incrementAndGet(); previewPage("Partial") },
             history = { if (finalReady.get()) finalPage("Partial final.") else messagePage(userMsg()) },
         )
         try {
-            val job = launchTurn(updates)
+            val job = launchTurn(updates, timing = timing)
             waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Partial" } }
             first.close()
             waitUntil { updates.any { it is TurnUpdate.Reconnecting } }
+            assertEquals(PlaybackReason.RECONNECT, timing.diagnostics.value?.reason)
             val callsAfterReconnect = previewCalls.get()
             delay(450)
             assertEquals(callsAfterReconnect, previewCalls.get())
@@ -1800,6 +1825,7 @@ class OpenCodeClientTest {
             assertEquals("Partial final.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
             assertEquals(1, updates.count { it is TurnUpdate.Finished })
             assertTrue(updates.none { it is TurnUpdate.Invalidated })
+            assertEquals(PlaybackReason.RECONNECT, timing.diagnostics.value?.reason)
         } finally {
             first.close()
             second.close()
@@ -1924,6 +1950,166 @@ class OpenCodeClientTest {
         val final = timing[TurnTiming.Point.FINAL]
         assertTrue(submit != null && firstText != null && final != null)
         assertTrue(submit!! <= firstText!! && firstText <= final!!)
+    }
+
+    @Test
+    fun diagnosticsReportProbeFallbackReasons() = runBlocking {
+        val cases = listOf(
+            ProbeDiagnosticsCase(
+                label = "unsupported version",
+                info = { serverInfo("2.6.6") },
+                expected = PlaybackReason.UNSUPPORTED_SERVER,
+            ),
+            ProbeDiagnosticsCase(
+                label = "v1 server",
+                info = { json("""{"version":"1.2.3","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}""") },
+                expected = PlaybackReason.UNSUPPORTED_SERVER,
+            ),
+            ProbeDiagnosticsCase(
+                label = "malformed version",
+                info = { json("""{"version":"garbage","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}""") },
+                expected = PlaybackReason.CHECK_UNAVAILABLE,
+            ),
+            ProbeDiagnosticsCase(
+                label = "info unavailable",
+                info = { json("""{"error":"down"}""", 503) },
+                expected = PlaybackReason.CHECK_UNAVAILABLE,
+            ),
+            ProbeDiagnosticsCase(
+                label = "info malformed",
+                info = { json("""{"version":""") },
+                expected = PlaybackReason.CHECK_UNAVAILABLE,
+            ),
+            ProbeDiagnosticsCase(
+                label = "tools available",
+                usage = { contextUsage(tools = """[{"label":"bash"}]""") },
+                expected = PlaybackReason.TOOLS_AVAILABLE,
+            ),
+            ProbeDiagnosticsCase(
+                label = "usage estimated",
+                usage = { contextUsage(source = "estimated") },
+                expected = PlaybackReason.CHECK_UNAVAILABLE,
+            ),
+            ProbeDiagnosticsCase(
+                label = "usage wrong session",
+                usage = { contextUsage(sessionId = "ses_other") },
+                expected = PlaybackReason.CHECK_UNAVAILABLE,
+            ),
+            ProbeDiagnosticsCase(
+                label = "usage malformed",
+                usage = { json("""{"data":{"sessionID":""") },
+                expected = PlaybackReason.CHECK_UNAVAILABLE,
+            ),
+        )
+        for (case in cases) {
+            val held = HeldSseBody()
+            val updates = CopyOnWriteArrayList<TurnUpdate>()
+            val finalReady = AtomicBoolean(false)
+            val timing = diagnosticsTiming()
+            installStreaming(
+                event = { heldSse(held) },
+                info = case.info ?: { serverInfo() },
+                usage = case.usage ?: { contextUsage() },
+                preview = { previewPage("NOPE") },
+                history = { if (finalReady.get()) finalPage("Fallback.") else messagePage(userMsg()) },
+            )
+            try {
+                val job = launchTurn(updates, timing = timing)
+                waitUntil { timing.diagnostics.value?.reason != null }
+                assertEquals(case.label, case.expected, timing.diagnostics.value?.reason)
+                finalReady.set(true)
+                held.close()
+                waitUntil { updates.any { it is TurnUpdate.Finished } }
+                withTimeout(5_000) { job.join() }
+                assertEquals(case.label, case.expected, timing.diagnostics.value?.reason)
+                assertTrue(case.label, updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+            } finally {
+                held.close()
+            }
+        }
+    }
+
+    @Test
+    fun diagnosticsTrackActualToolExecutionWhenStreamingDisabled() = runBlocking {
+        val held = HeldSseBody()
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val timing = diagnosticsTiming(false)
+        val runningTool = assistantMsg(
+            content = """[{"type":"tool","id":"t1","name":"bash","state":{"status":"running","input":{"cmd":"ls"},"metadata":{}}}]""",
+        )
+        val settledTool = assistantMsg(
+            content = """[{"type":"tool","id":"t1","name":"bash","state":{"status":"completed","input":{},"content":[{"type":"text","text":"output"}]}},{"type":"text","text":"Final."}]""",
+            completed = true,
+            finish = "stop",
+        )
+        install { request ->
+            val path = request.url.encodedPath
+            when {
+                request.method == "POST" && path == "/api/session/ses_1/prompt" -> promptAck()
+                path == "/api/event" -> heldSse(held)
+                path == "/api/session/ses_1/message" -> if (finalReady.get()) {
+                    messagePage(idleMsg(), settledTool, userMsg())
+                } else {
+                    messagePage(runningTool, userMsg())
+                }
+
+                path == "/api/session/ses_1/permission" -> json("""{"data":[]}""")
+                path == "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        try {
+            val job = launchTurn(updates, streaming = false, timing = timing)
+            waitUntil { timing.diagnostics.value?.toolExecution == true }
+            val during = timing.diagnostics.value
+            assertTrue(during?.enabled == false)
+            assertFalse(during?.incrementalText == true)
+            finalReady.set(true)
+            held.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            assertEquals("Final.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertTrue(timing.diagnostics.value?.toolExecution == true)
+        } finally {
+            held.close()
+        }
+    }
+
+    @Test
+    fun streamingConflictingExposedPreviewReportsConflict() = runBlocking {
+        val held = HeldSseBody()
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val previewCalls = AtomicInteger(0)
+        val timing = diagnosticsTiming()
+        installStreaming(
+            event = { heldSse(held) },
+            preview = {
+                when (previewCalls.incrementAndGet()) {
+                    1, 2 -> previewPage("Ready. Draft")
+                    else -> previewPage("Different answer")
+                }
+            },
+            history = { if (finalReady.get()) finalPage("Ready. Draft") else messagePage(userMsg()) },
+        )
+        try {
+            val job = launchTurn(updates, timing = timing)
+            waitUntil { updates.any { it is TurnUpdate.Invalidated } }
+            assertEquals(PlaybackReason.CONFLICT, timing.diagnostics.value?.reason)
+            assertTrue(timing.diagnostics.value?.incrementalText == true)
+            assertFalse(timing.diagnostics.value?.toolExecution == true)
+            val invalidatedIndex = updates.indexOfFirst { it is TurnUpdate.Invalidated }
+            assertTrue(updates.take(invalidatedIndex).any { it is TurnUpdate.Preview && it.text == "Ready. Draft" })
+            finalReady.set(true)
+            held.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            assertEquals("Ready. Draft", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertEquals(PlaybackReason.CONFLICT, timing.diagnostics.value?.reason)
+        } finally {
+            held.close()
+        }
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 5_000, condition: () -> Boolean) {
