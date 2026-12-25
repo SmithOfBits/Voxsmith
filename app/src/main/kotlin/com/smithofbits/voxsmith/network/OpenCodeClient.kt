@@ -1,5 +1,6 @@
 package com.smithofbits.voxsmith.network
 
+import com.smithofbits.voxsmith.core.PlaybackReason
 import com.smithofbits.voxsmith.core.RemoteSession
 import com.smithofbits.voxsmith.core.Request as CoreRequest
 import com.smithofbits.voxsmith.core.RequestKind
@@ -48,6 +49,17 @@ private sealed interface HistoryOutcome {
     data object AnchorMissing : HistoryOutcome
     data object Running : HistoryOutcome
     data class Completed(val text: String, val preview: PreviewHistory) : HistoryOutcome
+}
+
+private sealed interface ProbeOutcome {
+    data object Eligible : ProbeOutcome
+    data class Fallback(val reason: PlaybackReason) : ProbeOutcome
+}
+
+private sealed interface VersionFetch {
+    data class Parsed(val version: String) : VersionFetch
+    data object Unsupported : VersionFetch
+    data object Unavailable : VersionFetch
 }
 
 class OpenCodeClient private constructor(
@@ -159,7 +171,7 @@ class OpenCodeClient private constructor(
 
         val signals = Channel<EventSignal>(SIGNAL_CHANNEL_CAPACITY)
         val wake = WakeCoalescer(signals)
-        val previewPolicy = if (streaming) PreviewPolicy() else null
+        val previewPolicy = if (streaming) PreviewPolicy(timing) else null
         val previewGate = if (streaming) CompletableDeferred<Boolean>() else null
         val display = TurnDisplayState()
         val sseJob = launch {
@@ -179,6 +191,10 @@ class OpenCodeClient private constructor(
                 }
             }
             val fallbackPreview: () -> Unit = {
+                val policy = previewPolicy
+                if (policy != null && !policy.shouldStop()) {
+                    timing.fallback(PlaybackReason.RECONNECT)
+                }
                 previewPolicy?.fallback()
                 previewGate?.complete(false)
                 previewJob?.cancel()
@@ -191,12 +207,12 @@ class OpenCodeClient private constructor(
                     val history = inspectHistory(sessionId, promptId, pages, timing)
                     when (history) {
                         is HistoryOutcome.Completed -> {
+                            timing.mark(TurnTiming.Point.FINAL)
                             previewJob?.cancelAndJoin()
                             val exposedId = previewPolicy?.exposedMessageId()
                             val structurallyValid = exposedId == null ||
                                 (history.preview.compatible && history.preview.assistantId == exposedId)
                             previewPolicy?.onFinal(structurallyValid)?.let { send(it) }
-                            timing.mark(TurnTiming.Point.FINAL)
                             send(TurnUpdate.Finished(history.text))
                             return@channelFlow
                         }
@@ -213,6 +229,9 @@ class OpenCodeClient private constructor(
                             val pending = fetchPendingRequests(sessionId)
                             restRetries = 0
                             if (pending.isNotEmpty()) {
+                                if (previewPolicy != null) {
+                                    timing.fallback(PlaybackReason.PENDING_REQUEST)
+                                }
                                 val invalidated = previewPolicy?.disable()
                                 previewGate?.complete(false)
                                 previewJob?.cancelAndJoin()
@@ -260,16 +279,26 @@ class OpenCodeClient private constructor(
         gate: CompletableDeferred<Boolean>,
         emit: suspend (TurnUpdate) -> Unit,
     ) {
-        val eligible = withTimeoutOrNull(STREAM_PROBE_TIMEOUT_MS) {
+        val probe = withTimeoutOrNull(STREAM_PROBE_TIMEOUT_MS) {
             checkStreamingEligible(sessionId)
-        } ?: false
-        if (!eligible) return
+        } ?: ProbeOutcome.Fallback(PlaybackReason.CHECK_UNAVAILABLE)
+        if (!currentCoroutineContext().isActive) return
+        if (probe is ProbeOutcome.Fallback) {
+            timing.fallback(probe.reason)
+            policy.fallback()
+            return
+        }
         if (!gate.await()) return
+        if (!currentCoroutineContext().isActive) return
+        if (policy.shouldStop()) return
+        timing.eligible()
         while (currentCoroutineContext().isActive && !policy.shouldStop()) {
             val snapshot = withTimeoutOrNull(PREVIEW_REQUEST_TIMEOUT_MS) {
                 fetchPreviewSnapshot(sessionId, promptId, timing)
             }
             if (snapshot == null) {
+                if (!currentCoroutineContext().isActive) return
+                timing.fallback(PlaybackReason.PREVIEW_UNAVAILABLE)
                 policy.fallback()
                 break
             }
@@ -279,30 +308,45 @@ class OpenCodeClient private constructor(
         }
     }
 
-    private suspend fun checkStreamingEligible(sessionId: String): Boolean {
-        val version = verifiedVersion ?: fetchStreamingVersion() ?: return false
-        if (version != STREAMING_SERVER_VERSION) return false
-        return contextHasNoTools(sessionId)
+    private suspend fun checkStreamingEligible(sessionId: String): ProbeOutcome {
+        val version = verifiedVersion ?: when (val fetched = fetchStreamingVersion()) {
+            is VersionFetch.Parsed -> fetched.version
+            VersionFetch.Unsupported -> return ProbeOutcome.Fallback(PlaybackReason.UNSUPPORTED_SERVER)
+            VersionFetch.Unavailable -> return ProbeOutcome.Fallback(PlaybackReason.CHECK_UNAVAILABLE)
+        }
+        if (version != STREAMING_SERVER_VERSION) {
+            return ProbeOutcome.Fallback(PlaybackReason.UNSUPPORTED_SERVER)
+        }
+        return when (contextToolCheck(sessionId)) {
+            StreamingUsageCheck.ELIGIBLE -> ProbeOutcome.Eligible
+            StreamingUsageCheck.TOOLS_AVAILABLE -> ProbeOutcome.Fallback(PlaybackReason.TOOLS_AVAILABLE)
+            StreamingUsageCheck.CHECK_UNAVAILABLE -> ProbeOutcome.Fallback(PlaybackReason.CHECK_UNAVAILABLE)
+        }
     }
 
-    private suspend fun fetchStreamingVersion(): String? {
+    private suspend fun fetchStreamingVersion(): VersionFetch {
         val response = try {
             transport.request("GET", listOf("api", "info"))
         } catch (_: TransportException) {
-            return null
+            return VersionFetch.Unavailable
         }
         streamingSecureFailure(response.code)?.let { throw it }
-        if (response.code !in 200..299) return null
+        if (response.code !in 200..299) return VersionFetch.Unavailable
         val version = try {
             parseServerInfo(response.body)
         } catch (_: VoiceFailure) {
-            return null
+            val reported = reportedServerVersion(response.body)
+            return if (reported != null && isNumericVersion(reported) && !isV2Version(reported)) {
+                VersionFetch.Unsupported
+            } else {
+                VersionFetch.Unavailable
+            }
         }
         verifiedVersion = version
-        return version
+        return VersionFetch.Parsed(version)
     }
 
-    private suspend fun contextHasNoTools(sessionId: String): Boolean {
+    private suspend fun contextToolCheck(sessionId: String): StreamingUsageCheck {
         val response = try {
             transport.request(
                 "GET",
@@ -310,11 +354,11 @@ class OpenCodeClient private constructor(
                 query = listOf("topItems" to "1", "includeText" to "false"),
             )
         } catch (_: TransportException) {
-            return false
+            return StreamingUsageCheck.CHECK_UNAVAILABLE
         }
         streamingSecureFailure(response.code)?.let { throw it }
-        if (response.code !in 200..299) return false
-        return parseStreamingEligibility(response.body, sessionId)
+        if (response.code !in 200..299) return StreamingUsageCheck.CHECK_UNAVAILABLE
+        return classifyStreamingEligibility(response.body, sessionId)
     }
 
     private suspend fun fetchPreviewSnapshot(
@@ -338,6 +382,7 @@ class OpenCodeClient private constructor(
         } catch (_: VoiceFailure) {
             return null
         }
+        if (hasExecutedToolBeforeIdle(page.messages, promptId)) timing.toolExecution()
         return extractPreviewSnapshot(page.messages, promptId) {
             timing.mark(TurnTiming.Point.FIRST_TEXT)
         }
@@ -499,6 +544,8 @@ class OpenCodeClient private constructor(
             when (message.type) {
                 "user" -> throw VoiceFailure("This turn stopped because another message arrived.")
                 "assistant" -> {
+                    if (message.toolExecuted) timing.toolExecution()
+                    if (isRunningPartialText(message)) timing.incrementalText()
                     if (message.textParts.any { it.isNotBlank() }) {
                         timing.mark(TurnTiming.Point.FIRST_TEXT)
                     }

@@ -91,4 +91,5 @@ data class CallState(
     val active: Boolean = false,
     val replying: Boolean = false,
     val canStopSpeaking: Boolean = phase == Phase.Speaking,
+    val diagnostics: TurnDiagnostics? = null,
 )

@@ -28,6 +28,7 @@ internal data class WireMessage(
     val finish: String? = null,
     val partTypes: List<String> = emptyList(),
     val hasRetry: Boolean = false,
+    val toolExecuted: Boolean = false,
 )
 
 internal fun isFinalAssistant(message: WireMessage): Boolean =
@@ -142,11 +143,23 @@ internal fun parseServerInfo(body: ByteArray): String {
     return version
 }
 
-private fun isV2Version(version: String): Boolean {
+internal fun reportedServerVersion(body: ByteArray): String? = try {
+    parseJsonObject(body).stringOrNull("version")?.takeIf { it.isNotBlank() }
+} catch (_: VoiceFailure) {
+    null
+}
+
+internal fun isNumericVersion(version: String): Boolean {
     val core = version.substringBefore('-').substringBefore('+')
     val parts = core.split('.')
-    return parts.size >= 2 && parts[0] == "2" &&
+    return parts.size >= 2 &&
         parts.all { part -> part.isNotEmpty() && part.all { it in '0'..'9' } }
+}
+
+internal fun isV2Version(version: String): Boolean {
+    val core = version.substringBefore('-').substringBefore('+')
+    val parts = core.split('.')
+    return isNumericVersion(version) && parts[0] == "2"
 }
 
 internal fun parsePromptAck(body: ByteArray): PromptAck {
@@ -316,16 +329,22 @@ private fun parseWireMessage(obj: JsonObject): WireMessage {
     var hasRetry = false
     var finish: String? = null
     var outcome: String? = null
+    var toolExecuted = false
     when (type) {
         "assistant" -> {
             val content = obj.optionalArray("content") ?: JsonArray(emptyList())
             val resolvedPartTypes = ArrayList<String>(content.size)
-            textParts = content.mapNotNull { partElement ->
+            val resolvedTextParts = ArrayList<String>()
+            for (partElement in content) {
                 val part = partElement as? JsonObject ?: throw protocolFailure()
                 val partType = part.requireString("type")
                 resolvedPartTypes += partType
-                if (partType == "text") part.requireString("text") else null
+                when (partType) {
+                    "text" -> resolvedTextParts += part.requireString("text")
+                    "tool" -> if (!toolExecuted && toolPartExecuted(part)) toolExecuted = true
+                }
             }
+            textParts = resolvedTextParts
             partTypes = resolvedPartTypes
             val time = obj.optionalObject("time")
             completed = time?.optionalNumber("completed") != null
@@ -348,22 +367,38 @@ private fun parseWireMessage(obj: JsonObject): WireMessage {
         finish = finish,
         partTypes = partTypes,
         hasRetry = hasRetry,
+        toolExecuted = toolExecuted,
     )
 }
 
-internal fun parseStreamingEligibility(body: ByteArray, sessionId: String): Boolean {
+private fun toolPartExecuted(part: JsonObject): Boolean {
+    val state = part["state"] as? JsonObject ?: return false
+    val status = state.stringOrNull("status") ?: return false
+    if (status == "running" || status == "completed") return true
+    if (status != "error" && status != "failed") return false
+    val time = part["time"] as? JsonObject ?: return false
+    val ran = time["ran"] ?: return false
+    if (ran is JsonNull) return false
+    val primitive = ran as? JsonPrimitive ?: return false
+    if (primitive.isString) return false
+    return primitive.content.toDoubleOrNull()?.isFinite() == true
+}
+
+internal enum class StreamingUsageCheck { ELIGIBLE, TOOLS_AVAILABLE, CHECK_UNAVAILABLE }
+
+internal fun classifyStreamingEligibility(body: ByteArray, sessionId: String): StreamingUsageCheck {
     val root = try {
         parseJsonObject(body)
     } catch (_: VoiceFailure) {
-        return false
+        return StreamingUsageCheck.CHECK_UNAVAILABLE
     }
-    val data = root["data"] as? JsonObject ?: return false
-    val id = data.stringOrNull("sessionID") ?: return false
-    if (id != sessionId) return false
-    val prompt = data["prompt"] as? JsonObject ?: return false
-    if (prompt.stringOrNull("source") != "live") return false
-    val tools = prompt["tools"] as? JsonArray ?: return false
-    return tools.isEmpty()
+    val data = root["data"] as? JsonObject ?: return StreamingUsageCheck.CHECK_UNAVAILABLE
+    val id = data.stringOrNull("sessionID") ?: return StreamingUsageCheck.CHECK_UNAVAILABLE
+    if (id != sessionId) return StreamingUsageCheck.CHECK_UNAVAILABLE
+    val prompt = data["prompt"] as? JsonObject ?: return StreamingUsageCheck.CHECK_UNAVAILABLE
+    if (prompt.stringOrNull("source") != "live") return StreamingUsageCheck.CHECK_UNAVAILABLE
+    val tools = prompt["tools"] as? JsonArray ?: return StreamingUsageCheck.CHECK_UNAVAILABLE
+    return if (tools.isEmpty()) StreamingUsageCheck.ELIGIBLE else StreamingUsageCheck.TOOLS_AVAILABLE
 }
 
 private fun parseCursorNext(root: JsonObject): String? {

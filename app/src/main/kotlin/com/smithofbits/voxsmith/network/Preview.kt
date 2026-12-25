@@ -1,5 +1,7 @@
 package com.smithofbits.voxsmith.network
 
+import com.smithofbits.voxsmith.core.PlaybackReason
+import com.smithofbits.voxsmith.core.TurnTiming
 import com.smithofbits.voxsmith.core.TurnUpdate
 
 internal sealed interface PreviewSnapshot {
@@ -25,6 +27,37 @@ internal fun isPreviewSafeAssistant(message: WireMessage): Boolean {
         }
     }
     return textParts == 1 && message.textParts.singleOrNull()?.isNotBlank() == true
+}
+
+internal fun isRunningPartialText(message: WireMessage): Boolean {
+    if (message.type != "assistant" || message.completed || message.finish != null ||
+        message.hasError || message.hasRetry
+    ) {
+        return false
+    }
+    var textParts = 0
+    for (partType in message.partTypes) {
+        when (partType) {
+            "text" -> if (++textParts > 1) return false
+            "reasoning" -> Unit
+            else -> return false
+        }
+    }
+    return textParts == 1 && message.textParts.singleOrNull()?.isNotBlank() == true
+}
+
+internal fun hasExecutedToolBeforeIdle(messages: List<WireMessage>, promptId: String): Boolean {
+    val anchorIndex = messages.indexOfFirst { it.id == promptId }
+    if (anchorIndex < 0) return false
+    if (messages.count { it.id == promptId } > 1) return false
+    val anchor = messages[anchorIndex]
+    if (anchor.type != "user") return false
+    val newer = messages.subList(0, anchorIndex).asReversed()
+    for (message in newer) {
+        if (message.type == "idle" || message.type == "user") return false
+        if (message.type == "assistant" && message.toolExecuted) return true
+    }
+    return false
 }
 
 internal fun extractPreviewSnapshot(
@@ -79,7 +112,7 @@ internal fun extractPreviewSnapshot(
     }
 }
 
-internal class PreviewPolicy {
+internal class PreviewPolicy(private val timing: TurnTiming? = null) {
     private var stopped = false
     private var messageId: String? = null
     private var exposedMessageId: String? = null
@@ -103,7 +136,10 @@ internal class PreviewPolicy {
                 if (messageId != null) invalidate() else null
 
             is PreviewSnapshot.Pending -> onPending(snapshot.messageId)
-            is PreviewSnapshot.Text -> onText(snapshot.messageId, snapshot.text)
+            is PreviewSnapshot.Text -> {
+                if (snapshot.text.isNotBlank()) timing?.incrementalText()
+                onText(snapshot.messageId, snapshot.text)
+            }
             is PreviewSnapshot.FinishedMessage -> onFinished(snapshot)
             PreviewSnapshot.Settled -> {
                 stopped = true
@@ -137,9 +173,10 @@ internal class PreviewPolicy {
         }
         if (!text.startsWith(previous)) {
             stopped = true
-            if (exposedText.isNotEmpty() && !compatible(exposedText, text) && clearExposed()) {
-                return TurnUpdate.Invalidated
+            if (exposedText.isNotEmpty() && !compatible(exposedText, text)) {
+                return invalidate(PlaybackReason.CONFLICT)
             }
+            timing?.fallback(PlaybackReason.AMBIGUOUS)
             return null
         }
         observedText = text
@@ -152,12 +189,15 @@ internal class PreviewPolicy {
     }
 
     private fun onFinished(snapshot: PreviewSnapshot.FinishedMessage): TurnUpdate? {
-        if (messageId != null && messageId != snapshot.messageId) return invalidate()
+        if (messageId != null && messageId != snapshot.messageId) {
+            return invalidate(
+                if (exposedText.isNotEmpty()) PlaybackReason.CONFLICT else PlaybackReason.AMBIGUOUS,
+            )
+        }
         messageId = snapshot.messageId
         stopped = true
         if (exposedText.isEmpty() || compatible(exposedText, snapshot.text)) return null
-        clearExposed()
-        return TurnUpdate.Invalidated
+        return invalidate(PlaybackReason.CONFLICT)
     }
 
     private fun clearExposed(): Boolean {
@@ -167,14 +207,15 @@ internal class PreviewPolicy {
         return true
     }
 
-    private fun invalidate(): TurnUpdate? {
+    private fun invalidate(reason: PlaybackReason? = PlaybackReason.AMBIGUOUS): TurnUpdate? {
+        if (reason != null) timing?.fallback(reason)
         stopped = true
         observedText = null
         return if (clearExposed()) TurnUpdate.Invalidated else null
     }
 
     @Synchronized
-    fun disable(): TurnUpdate? = invalidate()
+    fun disable(): TurnUpdate? = invalidate(null)
 
     @Synchronized
     fun fallback() {
@@ -184,8 +225,11 @@ internal class PreviewPolicy {
     @Synchronized
     fun onFinal(structurallyValid: Boolean): TurnUpdate? {
         stopped = true
-        if (!clearExposed()) return null
-        return if (structurallyValid) null else TurnUpdate.Invalidated
+        if (!structurallyValid && exposedText.isNotEmpty()) {
+            return invalidate(PlaybackReason.CONFLICT)
+        }
+        clearExposed()
+        return null
     }
 
     private fun compatible(prefix: String, full: String): Boolean {

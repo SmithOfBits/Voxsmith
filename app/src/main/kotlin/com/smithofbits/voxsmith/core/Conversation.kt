@@ -43,6 +43,7 @@ class Conversation(
     private val _state = MutableStateFlow(CallState())
     val state: StateFlow<CallState> = _state.asStateFlow()
     internal var lastTiming: TurnTiming? = null
+    private var lastTimingOwner: Session? = null
     private var current: Session? = null
     private var sequence = 0L
 
@@ -50,6 +51,7 @@ class Conversation(
         if (current != null) return
         if (!hasMic) { _state.value = CallState(phase = Phase.Error, error = MICROPHONE_REQUIRED); return }
         lastTiming = null
+        lastTimingOwner = null
         val session = Session(sessionId, language, rate, streaming, scope.coroutineContext)
         current = session
         _state.value = CallState(phase = Phase.Connecting, active = true)
@@ -88,6 +90,7 @@ class Conversation(
         val snapshot = _state.value
         val turn = session.turn
         if (!snapshot.active || !snapshot.canStopSpeaking || turn == null || !isCurrentTurn(session, turn)) return
+        turn.timing.fallback(PlaybackReason.STOPPED)
         stopLocalSpeech(turn)
         updateTurn(turn) { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, error = null) }
         maybeCompleteTurn(turn)
@@ -267,6 +270,8 @@ class Conversation(
         val promptId = "msg_${UUID.randomUUID()}"
         val timing = session.captureTiming ?: TurnTiming().also { session.captureTiming = it }
         lastTiming = timing
+        lastTimingOwner = session
+        timing.beginDiagnostics(session.streaming)
         val turn = Turn(session, promptId, timing)
         session.turn = turn
         updateState {
@@ -274,8 +279,10 @@ class Conversation(
                 phase = Phase.Transcribing, error = null, request = null, replying = false,
                 transcript = bounded(it.transcript + Line(user = true, text = text)),
                 canStopSpeaking = true,
+                diagnostics = timing.diagnostics.value,
             )
         }
+        startDiagnosticsCollection(turn)
         startSpeechStream(turn)
         turn.remoteJob = session.sessionScope.launch { collectRemote(session, turn, text) }
         try {
@@ -318,6 +325,11 @@ class Conversation(
     private fun handleRemote(turn: Turn, mode: RemoteMode, request: Request?) {
         clearPendingReply(turn.session)
         turn.remoteMode = mode
+        when (mode) {
+            RemoteMode.ATTENTION -> turn.timing.fallback(PlaybackReason.PENDING_REQUEST)
+            RemoteMode.RECONNECTING -> turn.timing.fallback(PlaybackReason.RECONNECT)
+            else -> Unit
+        }
         updateTurn(turn) { state ->
             when (mode) {
                 RemoteMode.ATTENTION -> waiting(state).copy(request = request)
@@ -331,7 +343,10 @@ class Conversation(
     private fun handlePreview(turn: Turn, text: String) {
         if (!turn.session.streaming || turn.previewsBlocked) return
         if (text == turn.latestPreviewRaw) return
-        if (text.isNotBlank()) turn.timing.mark(TurnTiming.Point.FIRST_TEXT)
+        if (text.isNotBlank()) {
+            turn.timing.mark(TurnTiming.Point.FIRST_TEXT)
+            turn.timing.incrementalText()
+        }
         val previous = turn.latestPreviewRaw
         if (previous != null && !text.startsWith(previous)) {
             if (turn.committedPrefix.isNotEmpty()) {
@@ -351,6 +366,7 @@ class Conversation(
         if (turn.committedPrefix.isNotEmpty()) {
             suppressSpeech(turn)
         } else {
+            turn.timing.fallback(PlaybackReason.CONFLICT)
             blockPreviews(turn)
             turn.targetPrepared = ""
         }
@@ -386,7 +402,10 @@ class Conversation(
     }
 
     private fun onPreviewPrepared(turn: Turn, prepared: String) {
-        if (prepared.isBlank()) return
+        if (prepared.isBlank()) {
+            turn.previewHeldEmpty = true
+            return
+        }
         turn.timing.mark(TurnTiming.Point.FIRST_SEGMENT)
         val committed = turn.committedPrefix
         if (prepared.length <= committed.length) {
@@ -406,6 +425,7 @@ class Conversation(
         turn.remoteDone = true
         if (text.isNotBlank()) turn.timing.mark(TurnTiming.Point.FIRST_TEXT)
         turn.timing.mark(TurnTiming.Point.FINAL)
+        reportHeldPreview(turn)
         blockPreviews(turn)
         turn.targetPrepared = turn.committedPrefix
         clearPendingReply(turn.session)
@@ -532,6 +552,7 @@ class Conversation(
 
     private fun suppressSpeech(turn: Turn) {
         if (turn.speechAborted) return
+        turn.timing.fallback(PlaybackReason.CONFLICT)
         turn.speechAborted = true
         abortLocalSpeech(turn)
         updateTurn(turn) { it.copy(phase = gapPhase(turn, it)) }
@@ -579,7 +600,42 @@ class Conversation(
         turn.finalPrepJob = null
         turn.remoteJob?.cancel()
         turn.remoteJob = null
+        turn.diagnosticsJob?.cancel()
+        turn.diagnosticsJob = null
         cancelSpeechJob(turn)
+        turn.timing.finishDiagnostics()
+        publishFinishedDiagnostics(turn)
+    }
+
+    private fun reportHeldPreview(turn: Turn) {
+        if (!turn.previewHeldEmpty) return
+        val timing = turn.timing
+        val final = timing[TurnTiming.Point.FINAL] ?: return
+        val firstPlay = timing[TurnTiming.Point.FIRST_PLAY]
+        if (firstPlay != null && firstPlay < final) return
+        val segment = timing[TurnTiming.Point.FIRST_SEGMENT]
+        if (segment != null && segment < final) return
+        timing.fallback(PlaybackReason.NO_STABLE_TEXT)
+    }
+
+    private fun startDiagnosticsCollection(turn: Turn) {
+        val session = turn.session
+        turn.diagnosticsJob = session.sessionScope.launch {
+            turn.timing.diagnostics.collect { snapshot ->
+                if (snapshot != null && isCurrentTurn(session, turn)) {
+                    _state.update { state ->
+                        if (state.active) state.copy(diagnostics = snapshot) else state
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishFinishedDiagnostics(turn: Turn) {
+        val session = turn.session
+        val snapshot = turn.timing.diagnostics.value ?: return
+        if (current !== session || session.cleaned || session.turn !== turn) return
+        _state.update { state -> if (state.active) state.copy(diagnostics = snapshot) else state }
     }
 
     private fun isCurrentTurn(session: Session, turn: Turn): Boolean =
@@ -623,6 +679,10 @@ class Conversation(
         session.replyId = 0
         session.turn?.let { closeTurn(it) }
         session.turn = null
+        if (lastTimingOwner === session) {
+            lastTiming = null
+            lastTimingOwner = null
+        }
         session.job.cancel()
         safely { input.stop() }
         safely { output.stop() }
@@ -704,10 +764,12 @@ class Conversation(
         var previewJob: Job? = null
         var finalPrepJob: Job? = null
         var speakJob: Job? = null
+        var diagnosticsJob: Job? = null
         var remoteMode = RemoteMode.INITIAL
         var previewEpoch = 0L
         var latestPreviewRaw: String? = null
         var previewsBlocked = false
+        var previewHeldEmpty = false
         var targetPrepared = ""
         var committedPrefix = ""
         var terminal = false

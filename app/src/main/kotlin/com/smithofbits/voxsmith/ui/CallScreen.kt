@@ -47,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -113,6 +114,7 @@ fun CallScreen(
     val request = call.request
     val showRequest = active && request != null && !ending
     var requestTopPx by remember { mutableIntStateOf(0) }
+    var diagnosticsExpanded by rememberSaveable(active) { mutableStateOf(false) }
     val lastLine = call.transcript.lastOrNull()
 
     // Concise top-bar status; "Reply needed" takes priority over the underlying phase.
@@ -204,6 +206,14 @@ fun CallScreen(
                         .weight(1f)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
+                if (active) {
+                    Spacer(Modifier.width(4.dp))
+                    PlaybackDiagnosticsButton(
+                        diagnostics = call.diagnostics,
+                        expanded = diagnosticsExpanded,
+                        onClick = { diagnosticsExpanded = true },
+                    )
+                }
                 Spacer(Modifier.width(8.dp))
                 VoxMark(size = 26.dp)
                 Spacer(Modifier.width(12.dp))
@@ -319,6 +329,12 @@ fun CallScreen(
                 onStopSpeaking = onStopSpeaking,
                 onRoute = onRoute,
                 modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (active && diagnosticsExpanded) {
+            PlaybackDiagnosticsDialog(
+                diagnostics = call.diagnostics,
+                onDismiss = { diagnosticsExpanded = false },
             )
         }
     }
