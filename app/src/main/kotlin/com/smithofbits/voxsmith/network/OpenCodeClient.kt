@@ -3,11 +3,17 @@ package com.smithofbits.voxsmith.network
 import com.smithofbits.voxsmith.core.RemoteSession
 import com.smithofbits.voxsmith.core.Request as CoreRequest
 import com.smithofbits.voxsmith.core.RequestKind
+import com.smithofbits.voxsmith.core.TurnTiming
 import com.smithofbits.voxsmith.core.TurnUpdate
 import com.smithofbits.voxsmith.core.VoiceFailure
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
@@ -26,14 +32,22 @@ private const val MAX_ANCHOR_MISSES = 8
 private const val MESSAGE_PAGE_LIMIT = "40"
 private const val MAX_MESSAGE_PAGES = 5
 private const val SESSION_PAGE_LIMIT = "50"
+private const val SIGNAL_CHANNEL_CAPACITY = 16
+private const val STREAMING_SERVER_VERSION = "2.6.7"
+private const val STREAM_PROBE_TIMEOUT_MS = 2_000L
+private const val PREVIEW_SAMPLE_INTERVAL_MS = 350L
+private const val PREVIEW_REQUEST_TIMEOUT_MS = 1_500L
+private const val PREVIEW_PAGE_LIMIT = "5"
 private val REST_RETRY_DELAYS_MS = longArrayOf(150, 300, 600, 1200)
 
 private class RestRetryFailure(val reason: String) : Exception(reason)
 
+private data class PreviewHistory(val assistantId: String?, val compatible: Boolean)
+
 private sealed interface HistoryOutcome {
     data object AnchorMissing : HistoryOutcome
     data object Running : HistoryOutcome
-    data class Completed(val text: String) : HistoryOutcome
+    data class Completed(val text: String, val preview: PreviewHistory) : HistoryOutcome
 }
 
 class OpenCodeClient private constructor(
@@ -44,6 +58,9 @@ class OpenCodeClient private constructor(
 ) : RemoteSession {
     val origin: String = originInput
     private val transport: HttpTransport
+
+    @Volatile
+    private var verifiedVersion: String? = null
 
     init {
         val baseUrl = parseOrigin(originInput, allowLoopback)
@@ -85,9 +102,16 @@ class OpenCodeClient private constructor(
     }
 
     suspend fun test(): String = withContext(Dispatchers.IO) {
-        val response = jsonRequest("GET", listOf("api", "info"))
-        requireSuccess(response, Operation.INFO)
-        parseServerInfo(response.body)
+        try {
+            val response = jsonRequest("GET", listOf("api", "info"))
+            requireSuccess(response, Operation.INFO)
+            val version = parseServerInfo(response.body)
+            verifiedVersion = version
+            version
+        } catch (failure: VoiceFailure) {
+            verifiedVersion = null
+            throw failure
+        }
     }
 
     suspend fun sessions(cursor: String? = null): SessionPage = withContext(Dispatchers.IO) {
@@ -117,27 +141,62 @@ class OpenCodeClient private constructor(
         if (parseSessionBusy(response.body, sessionId)) throw VoiceFailure("Session is busy.")
     }
 
-    override fun turn(sessionId: String, promptId: String, text: String): Flow<TurnUpdate> = channelFlow {
+    override fun turn(sessionId: String, promptId: String, text: String): Flow<TurnUpdate> =
+        turn(sessionId, promptId, text, streaming = false, timing = TurnTiming())
+
+    override fun turn(
+        sessionId: String,
+        promptId: String,
+        text: String,
+        streaming: Boolean,
+        timing: TurnTiming,
+    ): Flow<TurnUpdate> = channelFlow {
         requireSessionId(sessionId)
         requirePromptId(promptId)
         if (text.isBlank()) throw VoiceFailure("The prompt is empty.")
+        timing.mark(TurnTiming.Point.SUBMIT)
         postPrompt(sessionId, promptId, text)
 
-        val signals = Channel<EventSignal>(Channel.UNLIMITED)
+        val signals = Channel<EventSignal>(SIGNAL_CHANNEL_CAPACITY)
         val wake = WakeCoalescer(signals)
+        val previewPolicy = if (streaming) PreviewPolicy() else null
+        val previewGate = if (streaming) CompletableDeferred<Boolean>() else null
         val display = TurnDisplayState()
-        val sseJob = launch { runEventPump(transport, sessionId, signals, wake) }
+        val sseJob = launch {
+            runEventPump(transport, sessionId, signals, wake)
+        }
+        var previewJob: Job? = null
         try {
             display.waitingShown = true
             send(TurnUpdate.Waiting)
+            if (previewPolicy != null && previewGate != null) {
+                val policy = previewPolicy
+                val gate = previewGate
+                previewJob = launch {
+                    runPreview(sessionId, promptId, policy, timing, gate) { update ->
+                        send(update)
+                    }
+                }
+            }
+            val fallbackPreview: () -> Unit = {
+                previewPolicy?.fallback()
+                previewGate?.complete(false)
+                previewJob?.cancel()
+            }
             var anchorMisses = 0
             var restRetries = 0
             while (currentCoroutineContext().isActive) {
                 val waitMs = try {
                     val pages = if (anchorMisses == 0) 1 else MAX_MESSAGE_PAGES
-                    val history = inspectHistory(sessionId, promptId, pages)
+                    val history = inspectHistory(sessionId, promptId, pages, timing)
                     when (history) {
                         is HistoryOutcome.Completed -> {
+                            previewJob?.cancelAndJoin()
+                            val exposedId = previewPolicy?.exposedMessageId()
+                            val structurallyValid = exposedId == null ||
+                                (history.preview.compatible && history.preview.assistantId == exposedId)
+                            previewPolicy?.onFinal(structurallyValid)?.let { send(it) }
+                            timing.mark(TurnTiming.Point.FINAL)
                             send(TurnUpdate.Finished(history.text))
                             return@channelFlow
                         }
@@ -153,28 +212,142 @@ class OpenCodeClient private constructor(
                         HistoryOutcome.Running -> {
                             val pending = fetchPendingRequests(sessionId)
                             restRetries = 0
-                            display.applyPending(pending) { update -> send(update) }
+                            if (pending.isNotEmpty()) {
+                                val invalidated = previewPolicy?.disable()
+                                previewGate?.complete(false)
+                                previewJob?.cancelAndJoin()
+                                invalidated?.let { send(it) }
+                                display.applyPending(pending) { update -> send(update) }
+                            } else {
+                                display.applyPending(pending) { update -> send(update) }
+                                previewGate?.complete(true)
+                            }
                             display.restRecovered { update -> send(update) }
                             anchorMisses = 0
                             RECONCILE_INTERVAL_MS
                         }
                     }
                 } catch (failure: RestRetryFailure) {
+                    fallbackPreview()
                     restRetries += 1
                     if (restRetries > REST_RETRY_DELAYS_MS.size) throw VoiceFailure(failure.reason)
                     display.restFailed { update -> send(update) }
-                    delayWithSignals(REST_RETRY_DELAYS_MS[restRetries - 1], signals, display, wake) { update ->
-                        send(update)
-                    }
+                    delayWithSignals(
+                        REST_RETRY_DELAYS_MS[restRetries - 1],
+                        signals,
+                        display,
+                        wake,
+                        fallbackPreview,
+                    ) { update -> send(update) }
                     continue
                 }
-                waitForSignal(waitMs, signals, display, wake) { update -> send(update) }
+                waitForSignal(waitMs, signals, display, wake, fallbackPreview) { update -> send(update) }
             }
         } finally {
-            sseJob.cancel()
+            withContext(NonCancellable) {
+                previewJob?.cancelAndJoin()
+                sseJob.cancelAndJoin()
+            }
             signals.close()
         }
     }.flowOn(Dispatchers.IO)
+
+    private suspend fun runPreview(
+        sessionId: String,
+        promptId: String,
+        policy: PreviewPolicy,
+        timing: TurnTiming,
+        gate: CompletableDeferred<Boolean>,
+        emit: suspend (TurnUpdate) -> Unit,
+    ) {
+        val eligible = withTimeoutOrNull(STREAM_PROBE_TIMEOUT_MS) {
+            checkStreamingEligible(sessionId)
+        } ?: false
+        if (!eligible) return
+        if (!gate.await()) return
+        while (currentCoroutineContext().isActive && !policy.shouldStop()) {
+            val snapshot = withTimeoutOrNull(PREVIEW_REQUEST_TIMEOUT_MS) {
+                fetchPreviewSnapshot(sessionId, promptId, timing)
+            }
+            if (snapshot == null) {
+                policy.fallback()
+                break
+            }
+            policy.onSnapshot(snapshot)?.let { emit(it) }
+            if (policy.shouldStop()) break
+            delay(PREVIEW_SAMPLE_INTERVAL_MS)
+        }
+    }
+
+    private suspend fun checkStreamingEligible(sessionId: String): Boolean {
+        val version = verifiedVersion ?: fetchStreamingVersion() ?: return false
+        if (version != STREAMING_SERVER_VERSION) return false
+        return contextHasNoTools(sessionId)
+    }
+
+    private suspend fun fetchStreamingVersion(): String? {
+        val response = try {
+            transport.request("GET", listOf("api", "info"))
+        } catch (_: TransportException) {
+            return null
+        }
+        streamingSecureFailure(response.code)?.let { throw it }
+        if (response.code !in 200..299) return null
+        val version = try {
+            parseServerInfo(response.body)
+        } catch (_: VoiceFailure) {
+            return null
+        }
+        verifiedVersion = version
+        return version
+    }
+
+    private suspend fun contextHasNoTools(sessionId: String): Boolean {
+        val response = try {
+            transport.request(
+                "GET",
+                listOf("api", "experimental", "session", sessionId, "context", "usage"),
+                query = listOf("topItems" to "1", "includeText" to "false"),
+            )
+        } catch (_: TransportException) {
+            return false
+        }
+        streamingSecureFailure(response.code)?.let { throw it }
+        if (response.code !in 200..299) return false
+        return parseStreamingEligibility(response.body, sessionId)
+    }
+
+    private suspend fun fetchPreviewSnapshot(
+        sessionId: String,
+        promptId: String,
+        timing: TurnTiming,
+    ): PreviewSnapshot? {
+        val response = try {
+            transport.request(
+                "GET",
+                listOf("api", "session", sessionId, "message"),
+                query = listOf("order" to "desc", "limit" to PREVIEW_PAGE_LIMIT),
+            )
+        } catch (_: TransportException) {
+            return null
+        }
+        streamingSecureFailure(response.code)?.let { throw it }
+        if (response.code !in 200..299) return null
+        val page = try {
+            parseMessagesPage(response.body)
+        } catch (_: VoiceFailure) {
+            return null
+        }
+        return extractPreviewSnapshot(page.messages, promptId) {
+            timing.mark(TurnTiming.Point.FIRST_TEXT)
+        }
+    }
+
+    private fun streamingSecureFailure(code: Int): VoiceFailure? = when {
+        code == 401 || code == 403 -> VoiceFailure("Authentication failed.")
+        code in 300..399 -> VoiceFailure("The server attempted a redirect.")
+        else -> null
+    }
 
     override suspend fun reply(sessionId: String, request: CoreRequest, answer: String) =
         withContext(Dispatchers.IO) {
@@ -286,6 +459,7 @@ class OpenCodeClient private constructor(
         sessionId: String,
         promptId: String,
         maxPages: Int,
+        timing: TurnTiming,
     ): HistoryOutcome {
         val newer = ArrayList<WireMessage>()
         var cursor: String? = null
@@ -318,27 +492,47 @@ class OpenCodeClient private constructor(
         if (!anchorFound) return HistoryOutcome.AnchorMissing
 
         var finalText: String? = null
+        var previewAssistantId: String? = null
+        var previewAssistantCount = 0
+        var previewCompatible = true
         for (message in newer.asReversed()) {
             when (message.type) {
                 "user" -> throw VoiceFailure("This turn stopped because another message arrived.")
                 "assistant" -> {
+                    if (message.textParts.any { it.isNotBlank() }) {
+                        timing.mark(TurnTiming.Point.FIRST_TEXT)
+                    }
+                    previewAssistantCount += 1
+                    if (previewAssistantCount == 1) {
+                        previewAssistantId = message.id
+                    } else {
+                        previewCompatible = false
+                    }
+                    if (!isPreviewSafeAssistant(message)) previewCompatible = false
                     if (isFinalAssistant(message)) {
                         val text = message.textParts.joinToString("\n").trim()
                         if (text.isNotBlank()) finalText = text
                     }
                 }
 
-                "idle" -> return when (message.outcome) {
-                    "succeeded" -> HistoryOutcome.Completed(
-                        finalText ?: throw VoiceFailure("The turn finished without a final response."),
+                "idle" -> {
+                    val preview = PreviewHistory(
+                        assistantId = if (previewAssistantCount == 1) previewAssistantId else null,
+                        compatible = previewCompatible && previewAssistantCount == 1,
                     )
+                    return when (message.outcome) {
+                        "succeeded" -> HistoryOutcome.Completed(
+                            finalText ?: throw VoiceFailure("The turn finished without a final response."),
+                            preview,
+                        )
 
-                    "failed" -> throw VoiceFailure("The turn failed.")
-                    "interrupted" -> throw VoiceFailure("The turn was interrupted.")
-                    else -> throw protocolFailure()
+                        "failed" -> throw VoiceFailure("The turn failed.")
+                        "interrupted" -> throw VoiceFailure("The turn was interrupted.")
+                        else -> throw protocolFailure()
+                    }
                 }
 
-                else -> Unit
+                else -> previewCompatible = false
             }
         }
         return HistoryOutcome.Running
@@ -349,10 +543,11 @@ class OpenCodeClient private constructor(
         signals: Channel<EventSignal>,
         display: TurnDisplayState,
         wake: WakeCoalescer,
+        onReconnect: () -> Unit,
         emit: suspend (TurnUpdate) -> Unit,
     ) {
         val signal = withTimeoutOrNull(timeoutMs) { signals.receiveCatching().getOrNull() }
-        handleSignal(signal, display, wake, emit)
+        handleSignal(signal, display, wake, onReconnect, emit)
     }
 
     private suspend fun delayWithSignals(
@@ -360,6 +555,7 @@ class OpenCodeClient private constructor(
         signals: Channel<EventSignal>,
         display: TurnDisplayState,
         wake: WakeCoalescer,
+        onReconnect: () -> Unit,
         emit: suspend (TurnUpdate) -> Unit,
     ) {
         val deadline = System.nanoTime() + delayMs * 1_000_000
@@ -369,7 +565,7 @@ class OpenCodeClient private constructor(
             val remainingMs = (remainingNanos / 1_000_000).coerceAtLeast(1)
             val signal = withTimeoutOrNull(remainingMs) { signals.receiveCatching().getOrNull() }
             if (signal == null) return
-            handleSignal(signal, display, wake, emit)
+            handleSignal(signal, display, wake, onReconnect, emit)
         }
     }
 
@@ -377,22 +573,27 @@ class OpenCodeClient private constructor(
         signal: EventSignal?,
         display: TurnDisplayState,
         wake: WakeCoalescer,
+        onReconnect: () -> Unit,
         emit: suspend (TurnUpdate) -> Unit,
     ) {
         when (signal) {
             is EventSignal.Fatal -> throw signal.failure
-            EventSignal.Disconnected -> display.streamDisconnected(emit)
+            EventSignal.Disconnected -> {
+                onReconnect()
+                display.streamDisconnected(emit)
+            }
+
             EventSignal.Connected -> display.streamConnected(emit)
-            EventSignal.Stopped -> display.streamStopped(emit)
+            EventSignal.Stopped -> {
+                onReconnect()
+                display.streamStopped(emit)
+            }
+
             EventSignal.Wake -> wake.consume()
             null -> Unit
         }
     }
 }
-
-private fun isFinalAssistant(message: WireMessage): Boolean =
-    message.completed && !message.hasError &&
-        message.finish != "tool-calls" && message.finish != "error" && message.finish != "content-filter"
 
 private class TurnDisplayState {
     var streamDown = false

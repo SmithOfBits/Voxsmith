@@ -29,7 +29,9 @@ internal class WakeCoalescer(private val signals: Channel<EventSignal>) {
     private val queued = AtomicBoolean(false)
 
     fun wake() {
-        if (queued.compareAndSet(false, true)) signals.trySend(EventSignal.Wake)
+        if (queued.compareAndSet(false, true) && signals.trySend(EventSignal.Wake).isFailure) {
+            queued.set(false)
+        }
     }
 
     fun consume() {

@@ -2,6 +2,7 @@ package com.smithofbits.voxsmith.network
 
 import com.smithofbits.voxsmith.core.Request
 import com.smithofbits.voxsmith.core.RequestKind
+import com.smithofbits.voxsmith.core.TurnTiming
 import com.smithofbits.voxsmith.core.TurnUpdate
 import com.smithofbits.voxsmith.core.VoiceFailure
 import java.net.InetAddress
@@ -12,8 +13,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -119,6 +122,119 @@ class OpenCodeClientTest {
             .addHeader("Content-Type", "text/event-stream")
             .body(body)
             .build()
+
+    private class HeldJsonBody(
+        private val release: CountDownLatch,
+        private val body: String,
+    ) : MockResponseBody {
+        private val bytes = body.toByteArray(Charsets.UTF_8)
+        override val contentLength: Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            release.await(10, TimeUnit.SECONDS)
+            sink.write(bytes)
+            sink.flush()
+        }
+    }
+
+    private class GateCase(
+        val label: String,
+        val info: () -> MockResponse,
+        val usage: (() -> MockResponse)?,
+        val expectContext: Boolean,
+    )
+
+    private class FinalCase(
+        val label: String,
+        val history: () -> MockResponse,
+        val finalText: String,
+        val invalidates: Boolean,
+    )
+
+    private fun serverInfo(version: String = "2.6.7"): MockResponse =
+        json("""{"version":"$version","pid":7,"urls":["https://example.com"],"paths":{"tmp":"/tmp/opencode"}}""")
+
+    private fun contextUsage(
+        sessionId: String = "ses_1",
+        source: String = "live",
+        tools: String = "[]",
+    ): MockResponse =
+        json("""{"data":{"sessionID":"$sessionId","prompt":{"source":"$source","tools":$tools}}}""")
+
+    private fun messagePage(vararg messages: String): MockResponse =
+        json("""{"data":[${messages.joinToString(",")}],"cursor":{"next":null}}""")
+
+    private fun userMsg(id: String = "msg_prompt_1"): String =
+        """{"id":"$id","type":"user","text":"hello"}"""
+
+    private fun idleMsg(outcome: String = "succeeded"): String =
+        """{"id":"msg_idle_1","type":"idle","outcome":"$outcome"}"""
+
+    private fun assistantMsg(
+        id: String = "msg_a",
+        content: String = """[{"type":"text","text":"Hi"}]""",
+        completed: Boolean = false,
+        finish: String? = null,
+        extra: String = "",
+    ): String = buildString {
+        append("{\"id\":\"").append(id).append("\",\"type\":\"assistant\",\"time\":")
+        append(if (completed) "{\"created\":1,\"completed\":2}" else "{\"created\":1}")
+        if (finish != null) append(",\"finish\":\"").append(finish).append("\"")
+        if (extra.isNotEmpty()) append(',').append(extra)
+        append(",\"content\":").append(content).append("}")
+    }
+
+    private fun redirect(): MockResponse =
+        MockResponse.Builder().code(302).addHeader("Location", "/login").body("").build()
+
+    private fun textPart(text: String): String = """[{"type":"text","text":"$text"}]"""
+
+    private fun previewPage(
+        text: String,
+        id: String = "msg_a",
+        content: String = textPart(text),
+    ): MockResponse = messagePage(assistantMsg(id = id, content = content), userMsg())
+
+    private fun finalPage(text: String, extra: List<String> = emptyList()): MockResponse = messagePage(
+        idleMsg(),
+        assistantMsg(content = textPart(text), completed = true, finish = "stop"),
+        *extra.toTypedArray(),
+        userMsg(),
+    )
+
+    private fun installStreaming(
+        event: () -> MockResponse,
+        info: () -> MockResponse = { serverInfo() },
+        usage: () -> MockResponse = { contextUsage() },
+        preview: () -> MockResponse = { previewPage("Unused") },
+        history: () -> MockResponse = { messagePage(userMsg()) },
+        permission: () -> MockResponse = { json("""{"data":[]}""") },
+        form: () -> MockResponse = { json("""{"data":[]}""") },
+    ): RoutingDispatcher = install { request ->
+        val path = request.url.encodedPath
+        when {
+            request.method == "POST" && path == "/api/session/ses_1/prompt" -> promptAck()
+            path == "/api/event" -> event()
+            path == "/api/info" -> info()
+            path == "/api/experimental/session/ses_1/context/usage" -> usage()
+            path == "/api/session/ses_1/message" && request.url.queryParameter("limit") == "5" -> preview()
+            path == "/api/session/ses_1/message" -> history()
+            path == "/api/session/ses_1/permission" -> permission()
+            path == "/api/session/ses_1/form" -> form()
+            else -> json("{}", 404)
+        }
+    }
+
+    private fun CoroutineScope.launchTurn(
+        updates: CopyOnWriteArrayList<TurnUpdate>,
+        streaming: Boolean = true,
+        timing: TurnTiming = TurnTiming(),
+        turnClient: OpenCodeClient = client(),
+    ) = launch(Dispatchers.Default) {
+        withTimeout(8_000) {
+            turnClient.turn("ses_1", "msg_prompt_1", "hello", streaming, timing).collect { updates += it }
+        }
+    }
 
     private fun bodyText(request: RecordedRequest): String =
         String(request.body?.toByteArray() ?: ByteArray(0), Charsets.UTF_8)
@@ -1232,6 +1348,582 @@ class OpenCodeClientTest {
         } finally {
             held.close()
         }
+    }
+
+    @Test
+    fun streamingPreviewUsesConfirmedSnapshotsAndTiming() = runBlocking {
+        val frames = listOf(
+            """{"type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_a","ordinal":0,"delta":"WRONG"}}""",
+            """{"type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_a","ordinal":0,"delta":"WRONG"}}""",
+            """{"type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_a","ordinal":1,"delta":"WRONG-2"}}""",
+            """{"type":"session.text.delta","data":{"sessionID":"ses_other","assistantMessageID":"msg_b","ordinal":0,"delta":"UNRELATED"}}""",
+            """{"type":"session.reasoning.delta","data":{"sessionID":"ses_1","delta":"hidden-reasoning"}}""",
+            """{"type":"session.text.started","data":{"sessionID":"ses_1","assistantMessageID":"msg_a","ordinal":0}}""",
+            """{"type":"session.tool.progress","data":{"sessionID":"ses_1","assistantMessageID":"msg_a","id":"t","metadata":{}}}""",
+            """{"type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}""",
+            """{"type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}""",
+        )
+        val held = HeldSseBody(frames.joinToString("") { "data: $it\n\n" })
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val previewCalls = AtomicInteger(0)
+        val timing = TurnTiming()
+        val dispatcher = installStreaming(
+            event = { heldSse(held) },
+            history = { if (finalReady.get()) finalPage("Hello world") else messagePage(userMsg()) },
+            preview = {
+                when (previewCalls.incrementAndGet()) {
+                    1 -> previewPage(
+                        "Hel",
+                        content = """[{"type":"reasoning","text":"hidden"},{"type":"text","text":"Hel"}]""",
+                    )
+                    2 -> previewPage("Hello")
+                    else -> previewPage("Hello world")
+                }
+            },
+        )
+        try {
+            val job = launchTurn(updates, timing = timing)
+            waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Hello world" } }
+            finalReady.set(true)
+            held.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            val previews = updates.filterIsInstance<TurnUpdate.Preview>().map { it.text }
+            assertEquals(listOf("Hel", "Hello", "Hello world"), previews.distinct())
+            assertFalse(previews.any {
+                it.contains("hidden") || it.contains("WRONG") || it.contains("UNRELATED")
+            })
+            assertEquals("Hello world", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertEquals(1, updates.count { it is TurnUpdate.Finished })
+            assertTrue(updates.none { it is TurnUpdate.Invalidated })
+            assertTrue(updates.first() is TurnUpdate.Waiting)
+            assertEquals(
+                1,
+                dispatcher.requests.count {
+                    it.method == "POST" && it.url.encodedPath == "/api/session/ses_1/prompt"
+                },
+            )
+
+            val usage = dispatcher.requests.single { it.url.encodedPath.contains("context/usage") }
+            assertEquals("1", usage.url.queryParameter("topItems"))
+            assertEquals("false", usage.url.queryParameter("includeText"))
+            assertEquals(1, dispatcher.requests.count { it.url.encodedPath == "/api/info" })
+            val previewReqs = dispatcher.requests.filter {
+                it.url.encodedPath == "/api/session/ses_1/message" && it.url.queryParameter("limit") == "5"
+            }
+            assertTrue(previewReqs.size >= 4 && previewReqs.all { it.url.queryParameter("order") == "desc" })
+            val historyReqs = dispatcher.requests.filter {
+                it.url.encodedPath == "/api/session/ses_1/message" && it.url.queryParameter("limit") == "40"
+            }
+            assertTrue(historyReqs.isNotEmpty())
+            assertTrue(dispatcher.requests.count { it.url.encodedPath == "/api/session/ses_1/permission" } <= 2)
+            assertTrue(dispatcher.requests.count { it.url.encodedPath == "/api/session/ses_1/form" } <= 2)
+            val types = dispatcher.requests.first { it.url.encodedPath == "/api/event" }
+                .url.queryParameterValues("types").filterNotNull()
+            assertFalse(types.contains("session.text.delta") || types.contains("session.text.started"))
+
+            val submit = timing[TurnTiming.Point.SUBMIT]
+            val first = timing[TurnTiming.Point.FIRST_TEXT]
+            val fin = timing[TurnTiming.Point.FINAL]
+            assertTrue(submit != null && first != null && fin != null)
+            assertTrue(submit!! <= first!! && first <= fin!!)
+        } finally {
+            held.close()
+        }
+    }
+
+    @Test
+    fun initialPendingPermissionBlocksPreviewUntilDelayedCheck() = runBlocking {
+        val held = HeldSseBody()
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val pendingMode = AtomicBoolean(true)
+        val permissionRelease = CountDownLatch(1)
+        val previewCalls = AtomicInteger(0)
+        val usageCalls = AtomicInteger(0)
+        val dispatcher = installStreaming(
+            event = { heldSse(held) },
+            usage = { usageCalls.incrementAndGet(); contextUsage() },
+            preview = { previewCalls.incrementAndGet(); previewPage("NOPE") },
+            history = { if (finalReady.get()) finalPage("Fallback.") else messagePage(userMsg()) },
+            permission = {
+                if (pendingMode.get()) {
+                    permissionRelease.await(5, TimeUnit.SECONDS)
+                    json(
+                        """{"data":[{"id":"perm_1","sessionID":"ses_1","action":"bash","resources":["ls"],"message":"Run?"}]}""",
+                    )
+                } else {
+                    json("""{"data":[]}""")
+                }
+            },
+        )
+        try {
+            val job = launchTurn(updates)
+            waitUntil { usageCalls.get() == 1 }
+            delay(450)
+            assertEquals(0, previewCalls.get())
+            assertTrue(updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+
+            pendingMode.set(false)
+            permissionRelease.countDown()
+            waitUntil { updates.any { it is TurnUpdate.Attention } }
+            assertEquals("perm_1", updates.filterIsInstance<TurnUpdate.Attention>().single().request.id)
+            assertTrue(updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+
+            finalReady.set(true)
+            held.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            assertEquals("Fallback.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertTrue(updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+            assertEquals(0, previewCalls.get())
+            assertEquals(1, dispatcher.requests.count { it.url.encodedPath.contains("context/usage") })
+        } finally {
+            permissionRelease.countDown()
+            held.close()
+        }
+    }
+
+    @Test
+    fun pendingPermissionAfterPreviewInvalidatesBeforeAttentionAndStopsSampling() = runBlocking {
+        val first = HeldSseBody(
+            trailer = """data: {"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}""" + "\n\n",
+        )
+        val second = HeldSseBody()
+        val sseCalls = AtomicInteger(0)
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val pendingMode = AtomicBoolean(false)
+        installStreaming(
+            event = { if (sseCalls.incrementAndGet() == 1) heldSse(first) else heldSse(second) },
+            preview = { previewPage("Hello") },
+            history = { if (finalReady.get()) finalPage("Done.") else messagePage(userMsg()) },
+            permission = {
+                if (pendingMode.get()) {
+                    json(
+                        """{"data":[{"id":"perm_1","sessionID":"ses_1","action":"bash","resources":["ls"],"message":"Run?"}]}""",
+                    )
+                } else {
+                    json("""{"data":[]}""")
+                }
+            },
+        )
+        try {
+            val job = launchTurn(updates)
+            waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Hello" } }
+            pendingMode.set(true)
+            first.close()
+            waitUntil { updates.any { it is TurnUpdate.Attention } }
+
+            val invalidatedIndex = updates.indexOfFirst { it is TurnUpdate.Invalidated }
+            val attentionIndex = updates.indexOfFirst { it is TurnUpdate.Attention }
+            assertTrue(invalidatedIndex >= 0 && attentionIndex > invalidatedIndex)
+            assertTrue(updates.take(invalidatedIndex).any { it is TurnUpdate.Preview && it.text == "Hello" })
+            assertTrue(updates.drop(invalidatedIndex + 1).none { it is TurnUpdate.Preview })
+            assertEquals("perm_1", updates.filterIsInstance<TurnUpdate.Attention>().single().request.id)
+
+            finalReady.set(true)
+            second.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            assertEquals("Done.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertEquals(1, updates.count { it is TurnUpdate.Invalidated })
+            assertEquals(1, updates.count { it is TurnUpdate.Finished })
+        } finally {
+            first.close()
+            second.close()
+        }
+    }
+
+    @Test
+    fun streamingGateFallsBackForUnsupportedMalformedOrToolEnabledSessions() = runBlocking {
+        val cases = listOf(
+            GateCase("unsupported version", { serverInfo("2.6.6") }, null, false),
+            GateCase("v1 server", { json("""{"version":"1.2.3","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}""") }, null, false),
+            GateCase("malformed info", { json("""{"version":""") }, null, false),
+            GateCase("info unavailable", { json("""{"error":"down"}""", 503) }, null, false),
+            GateCase("estimated source", { serverInfo() }, { contextUsage(source = "estimated") }, true),
+            GateCase(
+                "tools present",
+                { serverInfo() },
+                { contextUsage(tools = """[{"label":"bash","source":"tools","chars":1,"tokens":1}]""") },
+                true,
+            ),
+            GateCase("wrong session", { serverInfo() }, { contextUsage(sessionId = "ses_other") }, true),
+            GateCase("missing tools", { serverInfo() }, { json("""{"data":{"sessionID":"ses_1","prompt":{"source":"live"}}}""") }, true),
+            GateCase("malformed usage", { serverInfo() }, { json("""{"data":{"sessionID":""") }, true),
+            GateCase("usage missing", { serverInfo() }, { json("""{"_tag":"NotFoundError"}""", 404) }, true),
+        )
+        for (case in cases) {
+            val held = HeldSseBody()
+            val updates = CopyOnWriteArrayList<TurnUpdate>()
+            val finalReady = AtomicBoolean(false)
+            val infoCalls = AtomicInteger(0)
+            val contextCalls = AtomicInteger(0)
+            val previewCalls = AtomicInteger(0)
+            installStreaming(
+                event = { heldSse(held) },
+                info = { infoCalls.incrementAndGet(); case.info() },
+                usage = { contextCalls.incrementAndGet(); case.usage?.invoke() ?: json("{}", 404) },
+                preview = { previewCalls.incrementAndGet(); previewPage("LEAK") },
+                history = { if (finalReady.get()) finalPage("Fallback.") else messagePage(userMsg()) },
+            )
+            try {
+                val job = launchTurn(updates)
+                waitUntil { if (case.expectContext) contextCalls.get() > 0 else infoCalls.get() > 0 }
+                delay(120)
+                assertEquals(case.label, 1, infoCalls.get())
+                assertEquals(case.label, if (case.expectContext) 1 else 0, contextCalls.get())
+                assertEquals(case.label, 0, previewCalls.get())
+                assertTrue(case.label, updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+                finalReady.set(true)
+                held.close()
+                waitUntil { updates.any { it is TurnUpdate.Finished } }
+                withTimeout(5_000) { job.join() }
+                assertEquals(case.label, "Fallback.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+                assertTrue(case.label, updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+                assertEquals(case.label, 0, previewCalls.get())
+            } finally {
+                held.close()
+            }
+        }
+    }
+
+    @Test
+    fun streamingProbeAndPreviewFailSecureOnAuthAndRedirects() = runBlocking {
+        suspend fun runCase(label: String, expected: String, info: MockResponse?, usage: MockResponse?, preview: MockResponse?) {
+            val held = HeldSseBody()
+            val previewCalls = AtomicInteger(0)
+            installStreaming(
+                event = { heldSse(held) },
+                info = { info ?: serverInfo() },
+                usage = { usage ?: contextUsage() },
+                preview = { previewCalls.incrementAndGet(); preview ?: previewPage("Hi") },
+                history = { messagePage(userMsg()) },
+            )
+            try {
+                val failure = expectVoiceFailure {
+                    withTimeout(5_000) {
+                        client().turn("ses_1", "msg_prompt_1", "hello", streaming = true, timing = TurnTiming()).toList()
+                    }
+                }
+                assertTrue(label, failure.message!!.contains(expected))
+                if (preview != null) assertTrue(label, previewCalls.get() >= 1)
+            } finally {
+                held.close()
+            }
+        }
+        runCase("info auth", "Authentication failed", json("""{"_tag":"UnauthorizedError"}""", 401), null, null)
+        runCase("info redirect", "redirect", redirect(), null, null)
+        runCase("usage auth", "Authentication failed", null, json("""{"_tag":"UnauthorizedError"}""", 401), null)
+        runCase("usage redirect", "redirect", null, redirect(), null)
+        runCase("preview auth", "Authentication failed", null, null, json("""{"_tag":"UnauthorizedError"}""", 401))
+    }
+
+    @Test
+    fun durableFinalReconcilesTailCorrectionAndInvalidatesStructuralChanges() = runBlocking {
+        val toolContent = """[{"type":"tool","id":"t","name":"bash","state":{"status":"running","input":{},"metadata":{}}},{"type":"text","text":"Done."}]"""
+        val cases = listOf(
+            FinalCase("tail correction", { finalPage("Ready. Corrected answer.") }, "Ready. Corrected answer.", false),
+            FinalCase(
+                "replaced assistant",
+                {
+                    messagePage(
+                        idleMsg(),
+                        assistantMsg(id = "msg_b", content = textPart("Ready. Corrected answer."), completed = true, finish = "stop"),
+                        userMsg(),
+                    )
+                },
+                "Ready. Corrected answer.",
+                true,
+            ),
+            FinalCase(
+                "multiple assistants",
+                {
+                    messagePage(
+                        idleMsg(),
+                        assistantMsg(id = "msg_b", content = textPart("Done."), completed = true, finish = "stop"),
+                        assistantMsg(id = "msg_a", content = textPart("Ready. Draft"), completed = true, finish = "stop"),
+                        userMsg(),
+                    )
+                },
+                "Done.",
+                true,
+            ),
+            FinalCase(
+                "tool content",
+                {
+                    messagePage(
+                        idleMsg(),
+                        assistantMsg(id = "msg_a", content = toolContent, completed = true, finish = "stop"),
+                        userMsg(),
+                    )
+                },
+                "Done.",
+                true,
+            ),
+            FinalCase(
+                "retry content",
+                {
+                    messagePage(
+                        idleMsg(),
+                        assistantMsg(
+                            id = "msg_a",
+                            content = textPart("Done."),
+                            completed = true,
+                            finish = "stop",
+                            extra = "\"retry\":{\"attempt\":1,\"at\":2}",
+                        ),
+                        userMsg(),
+                    )
+                },
+                "Done.",
+                true,
+            ),
+            FinalCase(
+                "other ambiguity",
+                {
+                    messagePage(
+                        idleMsg(),
+                        assistantMsg(id = "msg_a", content = textPart("Done."), completed = true, finish = "stop"),
+                        """{"id":"msg_c","type":"compaction","status":"running"}""",
+                        userMsg(),
+                    )
+                },
+                "Done.",
+                true,
+            ),
+        )
+        for (case in cases) {
+            val held = HeldSseBody()
+            val updates = CopyOnWriteArrayList<TurnUpdate>()
+            val finalReady = AtomicBoolean(false)
+            installStreaming(
+                event = { heldSse(held) },
+                preview = { previewPage("Ready. Draft") },
+                history = { if (finalReady.get()) case.history() else messagePage(userMsg()) },
+            )
+            try {
+                val job = launchTurn(updates)
+                waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Ready. Draft" } }
+                finalReady.set(true)
+                held.close()
+                waitUntil { updates.any { it is TurnUpdate.Finished } }
+                withTimeout(5_000) { job.join() }
+                assertEquals(case.label, case.finalText, updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+                assertEquals(case.label, 1, updates.count { it is TurnUpdate.Finished })
+                val invalidatedIndex = updates.indexOfFirst { it is TurnUpdate.Invalidated }
+                if (case.invalidates) {
+                    val previewIndex = updates.indexOfFirst { it is TurnUpdate.Preview && it.text == "Ready. Draft" }
+                    val finishedIndex = updates.indexOfFirst { it is TurnUpdate.Finished }
+                    assertTrue(case.label, invalidatedIndex > previewIndex && invalidatedIndex < finishedIndex)
+                    assertEquals(case.label, 1, updates.count { it is TurnUpdate.Invalidated })
+                } else {
+                    assertTrue(case.label, invalidatedIndex < 0)
+                }
+            } finally {
+                held.close()
+            }
+        }
+    }
+
+    @Test
+    fun streamingToolSnapshotInvalidatesPreviewBeforeSettlement() = runBlocking {
+        val held = HeldSseBody()
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val previewCalls = AtomicInteger(0)
+        val toolContent = """[{"type":"text","text":"Let me check."},{"type":"tool","id":"t1","name":"bash","state":{"status":"running","input":{},"metadata":{}}}]"""
+        installStreaming(
+            event = { heldSse(held) },
+            preview = {
+                if (previewCalls.incrementAndGet() <= 2) previewPage("Let me check.")
+                else previewPage("Let me check.", content = toolContent)
+            },
+            history = {
+                if (finalReady.get()) {
+                    finalPage(
+                        "Done.",
+                        listOf(assistantMsg(content = textPart("Let me check."), completed = true, finish = "tool-calls")),
+                    )
+                } else {
+                    messagePage(userMsg())
+                }
+            },
+        )
+        try {
+            val job = launchTurn(updates)
+            waitUntil { updates.any { it is TurnUpdate.Invalidated } }
+            val invalidatedIndex = updates.indexOfFirst { it is TurnUpdate.Invalidated }
+            assertTrue(updates.take(invalidatedIndex).any { it is TurnUpdate.Preview && it.text == "Let me check." })
+            assertTrue(updates.drop(invalidatedIndex).none { it is TurnUpdate.Preview })
+            finalReady.set(true)
+            held.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            assertEquals("Done.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertEquals(1, updates.count { it is TurnUpdate.Invalidated })
+            assertEquals(1, updates.count { it is TurnUpdate.Finished })
+        } finally {
+            held.close()
+        }
+    }
+
+    @Test
+    fun streamingReconnectFallsBackToSettlementWithoutInvalidatingCompatiblePreview() = runBlocking {
+        val first = HeldSseBody()
+        val second = HeldSseBody()
+        val sseCalls = AtomicInteger(0)
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        val finalReady = AtomicBoolean(false)
+        val previewCalls = AtomicInteger(0)
+        installStreaming(
+            event = { if (sseCalls.incrementAndGet() == 1) heldSse(first) else heldSse(second) },
+            preview = { previewCalls.incrementAndGet(); previewPage("Partial") },
+            history = { if (finalReady.get()) finalPage("Partial final.") else messagePage(userMsg()) },
+        )
+        try {
+            val job = launchTurn(updates)
+            waitUntil { updates.any { it is TurnUpdate.Preview && it.text == "Partial" } }
+            first.close()
+            waitUntil { updates.any { it is TurnUpdate.Reconnecting } }
+            val callsAfterReconnect = previewCalls.get()
+            delay(450)
+            assertEquals(callsAfterReconnect, previewCalls.get())
+            assertTrue(updates.none { it is TurnUpdate.Invalidated })
+
+            finalReady.set(true)
+            second.close()
+            waitUntil { updates.any { it is TurnUpdate.Finished } }
+            withTimeout(5_000) { job.join() }
+            assertEquals("Partial final.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertEquals(1, updates.count { it is TurnUpdate.Finished })
+            assertTrue(updates.none { it is TurnUpdate.Invalidated })
+        } finally {
+            first.close()
+            second.close()
+        }
+    }
+
+    @Test
+    fun streamingShortAnswerIsNotDelayedByHangingProbe() = runBlocking {
+        val release = CountDownLatch(1)
+        val held = HeldSseBody()
+        val previewCalls = AtomicInteger(0)
+        val heldUsage = HeldJsonBody(
+            release,
+            """{"data":{"sessionID":"ses_1","prompt":{"source":"live","tools":[]}}}""",
+        )
+        installStreaming(
+            event = { heldSse(held) },
+            usage = {
+                MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .body(heldUsage)
+                    .build()
+            },
+            preview = { previewCalls.incrementAndGet(); previewPage("NOPE") },
+            history = { finalPage("Fast.") },
+        )
+        try {
+            val started = System.nanoTime()
+            val updates = withTimeout(3_000) {
+                client().turn("ses_1", "msg_prompt_1", "hello", streaming = true, timing = TurnTiming()).toList()
+            }
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            assertEquals("Fast.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            assertTrue(updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+            assertTrue("elapsed=$elapsedMs", elapsedMs < 1_500)
+            assertEquals(0, previewCalls.get())
+        } finally {
+            release.countDown()
+            held.close()
+        }
+    }
+
+    @Test
+    fun streamingVersionCheckIsCachedAndUsageProbeRunsFreshPerTurn() = runBlocking {
+        val infoCalls = AtomicInteger(0)
+        val usageCalls = AtomicInteger(0)
+        val finalReady = AtomicBoolean(false)
+        val heldRef = AtomicReference<HeldSseBody?>()
+        val updates = CopyOnWriteArrayList<TurnUpdate>()
+        installStreaming(
+            event = { heldRef.get()?.let { heldSse(it) } ?: json("{}", 404) },
+            info = { infoCalls.incrementAndGet(); serverInfo() },
+            usage = { usageCalls.incrementAndGet(); contextUsage() },
+            history = { if (finalReady.get()) finalPage("Ok.") else messagePage(userMsg()) },
+        )
+        suspend fun runTurn(turnClient: OpenCodeClient, expectedUsage: Int) {
+            val held = HeldSseBody()
+            heldRef.set(held)
+            updates.clear()
+            try {
+                val job = launchTurn(updates, turnClient = turnClient)
+                waitUntil { usageCalls.get() >= expectedUsage }
+                delay(80)
+                finalReady.set(true)
+                held.close()
+                waitUntil { updates.any { it is TurnUpdate.Finished } }
+                withTimeout(5_000) { job.join() }
+                assertEquals("Ok.", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+            } finally {
+                finalReady.set(false)
+                held.close()
+                heldRef.set(null)
+            }
+        }
+        val first = client()
+        runTurn(first, 1)
+        assertEquals(1, infoCalls.get())
+        assertEquals(1, usageCalls.get())
+        runTurn(first, 2)
+        assertEquals(1, infoCalls.get())
+        assertEquals(2, usageCalls.get())
+        val second = client()
+        assertEquals("2.6.7", withTimeout(5_000) { second.test() })
+        assertEquals(2, infoCalls.get())
+        runTurn(second, 3)
+        assertEquals(2, infoCalls.get())
+        assertEquals(3, usageCalls.get())
+    }
+
+    @Test
+    fun disabledTurnMarksTimingAndMakesNoStreamingRequests() = runBlocking {
+        val historyCalls = AtomicInteger(0)
+        val dispatcher = installStreaming(
+            event = { sse("""{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}""") },
+            history = {
+                if (historyCalls.incrementAndGet() == 1) {
+                    messagePage(assistantMsg(content = textPart("Early")), userMsg())
+                } else {
+                    finalPage("Final")
+                }
+            },
+        )
+        val timing = TurnTiming()
+        val updates = withTimeout(8_000) {
+            client().turn("ses_1", "msg_prompt_1", "hello", streaming = false, timing = timing).toList()
+        }
+        assertEquals("Final", updates.filterIsInstance<TurnUpdate.Finished>().single().text)
+        assertTrue(updates.none { it is TurnUpdate.Preview || it is TurnUpdate.Invalidated })
+        assertTrue(dispatcher.requests.none { it.url.encodedPath == "/api/info" || it.url.encodedPath.contains("context/usage") })
+        assertTrue(dispatcher.requests.none {
+            it.url.encodedPath == "/api/session/ses_1/message" && it.url.queryParameter("limit") == "5"
+        })
+        assertTrue(dispatcher.requests.filter { it.url.encodedPath == "/api/session/ses_1/message" }
+            .all { it.url.queryParameter("limit") == "40" })
+        val types = dispatcher.requests.first { it.url.encodedPath == "/api/event" }
+            .url.queryParameterValues("types").filterNotNull()
+        assertTrue(types.contains("session.execution.succeeded"))
+        assertFalse(types.contains("session.text.delta") || types.contains("session.text.started"))
+        val submit = timing[TurnTiming.Point.SUBMIT]
+        val firstText = timing[TurnTiming.Point.FIRST_TEXT]
+        val final = timing[TurnTiming.Point.FINAL]
+        assertTrue(submit != null && firstText != null && final != null)
+        assertTrue(submit!! <= firstText!! && firstText <= final!!)
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 5_000, condition: () -> Boolean) {

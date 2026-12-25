@@ -26,7 +26,13 @@ internal data class WireMessage(
     val completed: Boolean = false,
     val hasError: Boolean = false,
     val finish: String? = null,
+    val partTypes: List<String> = emptyList(),
+    val hasRetry: Boolean = false,
 )
+
+internal fun isFinalAssistant(message: WireMessage): Boolean =
+    message.completed && !message.hasError &&
+        message.finish != "tool-calls" && message.finish != "error" && message.finish != "content-filter"
 
 internal fun parseOrigin(origin: String, allowLoopback: Boolean): HttpUrl {
     if (origin.isEmpty() || origin.any { it.isWhitespace() || it.isISOControl() }) {
@@ -304,22 +310,29 @@ private fun parseWireMessage(obj: JsonObject): WireMessage {
     val type = obj.requireString("type")
     if (id.isBlank() || type.isBlank()) throw protocolFailure()
     var textParts: List<String> = emptyList()
+    var partTypes: List<String> = emptyList()
     var completed = false
     var hasError = false
+    var hasRetry = false
     var finish: String? = null
     var outcome: String? = null
     when (type) {
         "assistant" -> {
             val content = obj.optionalArray("content") ?: JsonArray(emptyList())
+            val resolvedPartTypes = ArrayList<String>(content.size)
             textParts = content.mapNotNull { partElement ->
                 val part = partElement as? JsonObject ?: throw protocolFailure()
                 val partType = part.requireString("type")
+                resolvedPartTypes += partType
                 if (partType == "text") part.requireString("text") else null
             }
+            partTypes = resolvedPartTypes
             val time = obj.optionalObject("time")
             completed = time?.optionalNumber("completed") != null
             val error = obj["error"]
             hasError = error != null && error !is JsonNull
+            val retry = obj["retry"]
+            hasRetry = retry != null && retry !is JsonNull
             finish = obj.optionalString("finish")
         }
 
@@ -333,7 +346,24 @@ private fun parseWireMessage(obj: JsonObject): WireMessage {
         completed = completed,
         hasError = hasError,
         finish = finish,
+        partTypes = partTypes,
+        hasRetry = hasRetry,
     )
+}
+
+internal fun parseStreamingEligibility(body: ByteArray, sessionId: String): Boolean {
+    val root = try {
+        parseJsonObject(body)
+    } catch (_: VoiceFailure) {
+        return false
+    }
+    val data = root["data"] as? JsonObject ?: return false
+    val id = data.stringOrNull("sessionID") ?: return false
+    if (id != sessionId) return false
+    val prompt = data["prompt"] as? JsonObject ?: return false
+    if (prompt.stringOrNull("source") != "live") return false
+    val tools = prompt["tools"] as? JsonArray ?: return false
+    return tools.isEmpty()
 }
 
 private fun parseCursorNext(root: JsonObject): String? {
