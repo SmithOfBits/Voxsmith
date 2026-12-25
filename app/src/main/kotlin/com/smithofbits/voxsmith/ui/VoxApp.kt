@@ -17,9 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smithofbits.voxsmith.app.VoxViewModel
 import com.smithofbits.voxsmith.core.Phase
@@ -36,8 +33,9 @@ private const val ROUTE_CALL = "call"
  * - First run (nothing saved) always lands on Settings; a saved launch defaults to the
  *   Call page when a session is already selected, otherwise to Sessions.
  * - Choosing a session only opens the Call page; recording starts solely from Start call.
- * - The call ends on Activity ON_STOP (home, lock, another app); the screen stays on while
- *   a call is active. RECORD_AUDIO is requested only when Start call is tapped.
+ * - The call ends in MainActivity ON_STOP (home, lock, another app, finish), except across
+ *   configuration changes; the screen stays on while a call is active. RECORD_AUDIO is
+ *   requested only when Start call is tapped.
  * - Settings cannot overlap a live call: entering Settings ends an active call first.
  */
 @Composable
@@ -49,23 +47,11 @@ fun VoxApp(viewModel: VoxViewModel) {
 
     val context = LocalContext.current
     val view = LocalView.current
-    val lifecycleOwner = LocalLifecycleOwner.current
 
     var route by rememberSaveable { mutableStateOf(ROUTE_AUTO) }
     var micDenied by remember { mutableStateOf(false) }
     // Session id a RECORD_AUDIO request was launched for; cleared as soon as its result arrives.
     var micRequestFor by remember { mutableStateOf<String?>(null) }
-
-    // Foreground-only: any stop (home, lock, another app) unconditionally ends an active call.
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.end()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
 
     DisposableEffect(call.active) {
         view.keepScreenOn = call.active
@@ -75,6 +61,8 @@ fun VoxApp(viewModel: VoxViewModel) {
     val screen = when {
         !state.saved -> VoxScreen.Settings
         route == ROUTE_SETTINGS -> VoxScreen.Settings
+        // A retained active call must stay visible after recreation, independent of the saved route.
+        call.active && state.selected != null -> VoxScreen.Call
         route == ROUTE_CALL && state.selected != null -> VoxScreen.Call
         route == ROUTE_AUTO && state.selected != null -> VoxScreen.Call
         else -> VoxScreen.Sessions
