@@ -16,15 +16,16 @@ private val AUTOLINK = Regex("""(?i)<(?:(?:https?|ftp|mailto):[^>\s]+|www\.[^>\s
 private val HTML_TAG = Regex("""</?[A-Za-z][^>\n]{0,300}>""")
 private val MODEL_BRACKET = Regex("""(?i)\[(?:cls|sep|pad|unk|mask|inst|/inst|s|/s|bos|eos|eot|sos)\]""")
 private val URL = Regex("""(?i)(?:(?:(?:https?|ftp|file|wss?)://|www\.|mailto:)[^\s<>"'`]+|(?<![@\w.-])(?:[a-z0-9-]{1,63}\.){1,5}(?:com|org|net|io|dev|ai|app|co|gr|uk|de|edu|gov|info)\b(?:/[^\s<>"'`]*)?(?![\w-]))""")
-private val SECRET_ASSIGNMENT = Regex(
-    """(?i)(?:"|')?\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|client[\s_-]?secret|private[\s_-]?key|password|passwd|passphrase|secret|token|bearer|cookie|set-cookie)\b(?:"|')?\s*(?::|=)\s*(?:(?:bearer|basic|digest)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"""
+private val SECRET_ASSIGNMENT_MARKER = Regex(
+    """(?i)(?:"|')?\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|client[\s_-]?secret|private[\s_-]?key|password|passwd|passphrase|secret|token|bearer|cookie|set-cookie)\b(?:"|')?\s*(?::|=)\s*"""
 )
 private val KNOWN_TOKENS = Regex(
     """(?i)\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}|glpat-[A-Za-z0-9_-]{4,}|xox[baprs]-[A-Za-z0-9-]{4,}|AIza[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{8,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_=-]{4,})"""
 )
-private val SPOKEN_SECRET = Regex(
-    """(?i)\b(?:"|')?(?:password|passwd|passphrase|api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|client[\s_-]?secret|private[\s_-]?key|secret|token)\b(?:"|')?\s+is\s+("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"""
+private val SPOKEN_SECRET_MARKER = Regex(
+    """(?i)\b(?:"|')?(?:password|passwd|passphrase|api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|client[\s_-]?secret|private[\s_-]?key|secret|token)\b(?:"|')?\s+is\s+"""
 )
+private val AUTH_SCHEMES = listOf("bearer", "basic", "digest")
 private val BEARER = Regex("""(?i)\bbearer\s+(?!(?:of|the|a|an|to|for|with|and|or)\b)[^\s,;]{3,}""")
 private val BASIC = Regex("""(?i:basic)\s+(?=[A-Za-z0-9+/=]{8,})(?=[A-Za-z0-9+/=]*[A-Z0-9+/=])[A-Za-z0-9+/=]{8,}""")
 private val EMPHASIS = Regex("""\*\*|__|~~|\*""")
@@ -375,11 +376,109 @@ private fun stripUrls(text: String): String = URL.replace(text) { m ->
 
 private fun stripSecrets(text: String): String {
     var s = PEM_BLOCK.replace(text, " ")
+    s = redactSecretMatches(s, SECRET_ASSIGNMENT_MARKER, spoken = false)
+    s = redactSecretMatches(s, SPOKEN_SECRET_MARKER, spoken = true)
     s = KNOWN_TOKENS.replace(s, " ")
-    s = SECRET_ASSIGNMENT.replace(s, " ")
-    s = SPOKEN_SECRET.replace(s) { m -> if (looksSpokenSecret(m.groupValues[1])) " " else m.value }
     s = BEARER.replace(s, " ")
     return BASIC.replace(s, " ")
+}
+
+private data class SecretValue(
+    val start: Int,
+    val end: Int,
+    val quoted: Boolean = false,
+    val incompleteQuote: Boolean = false,
+)
+
+private fun redactSecretMatches(
+    text: String,
+    marker: Regex,
+    spoken: Boolean,
+): String {
+    var out: StringBuilder? = null
+    var cursor = 0
+    var search = 0
+    while (search < text.length) {
+        val match = marker.find(text, search) ?: break
+        val markerEnd = match.range.last + 1
+        var value = readSecretValue(text, markerEnd)
+        if (!spoken) {
+            val afterScheme = authSchemeEnd(text, markerEnd)
+            if (afterScheme > markerEnd) {
+                val schemeValue = readSecretValue(text, afterScheme)
+                if (schemeValue != null) value = schemeValue
+            }
+        }
+        if (value == null) {
+            search = markerEnd
+            continue
+        }
+        val keep = spoken && !value.incompleteQuote && !shouldDropSpokenSecret(text, value)
+        if (keep) {
+            search = value.end
+            continue
+        }
+        var builder = out
+        if (builder == null) {
+            builder = StringBuilder(text.length)
+            out = builder
+        }
+        builder.append(text, cursor, match.range.first)
+        builder.append(' ')
+        cursor = value.end
+        search = value.end
+    }
+    val builder = out ?: return text
+    builder.append(text, cursor, text.length)
+    return builder.toString()
+}
+
+private fun authSchemeEnd(text: String, start: Int): Int {
+    for (scheme in AUTH_SCHEMES) {
+        if (!text.regionMatches(start, scheme, 0, scheme.length, ignoreCase = true)) continue
+        var i = start + scheme.length
+        if (i >= text.length || !text[i].isWhitespace()) continue
+        while (i < text.length && text[i].isWhitespace()) i++
+        return i
+    }
+    return start
+}
+
+private fun readSecretValue(text: String, start: Int): SecretValue? {
+    if (start >= text.length) return null
+    val first = text[start]
+    if (first == '"' || first == '\'') {
+        var i = start + 1
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '\r' || c == '\n') {
+                return SecretValue(start, i, quoted = true, incompleteQuote = true)
+            }
+            if (c == '\\') {
+                i += if (i + 1 < text.length && text[i + 1] != '\r' && text[i + 1] != '\n') 2 else 1
+                continue
+            }
+            if (c == first) return SecretValue(start, i + 1, quoted = true)
+            i++
+        }
+        return SecretValue(start, text.length, quoted = true, incompleteQuote = true)
+    }
+    if (first.isWhitespace() || first == ',' || first == ';') return null
+    var i = start + 1
+    while (i < text.length) {
+        val c = text[i]
+        if (c.isWhitespace() || c == ',' || c == ';') break
+        i++
+    }
+    return SecretValue(start, i)
+}
+
+private fun shouldDropSpokenSecret(text: String, value: SecretValue): Boolean {
+    val raw = text.substring(value.start, value.end)
+    if (looksSpokenSecret(raw)) return true
+    if (!value.quoted) return false
+    val inner = raw.substring(1, raw.length - 1).trim()
+    return inner.any { it.isWhitespace() }
 }
 
 private fun looksSpokenSecret(value: String): Boolean {

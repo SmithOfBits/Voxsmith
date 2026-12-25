@@ -7,6 +7,11 @@ import org.junit.Test
 
 class PrepareSpeechTest {
 
+    private val secretMarkers = listOf(
+        "Visible. Follow up with api_key=", "Visible. Follow up with password=",
+        "Visible. Authorization: Bearer ", "The password is ", "The access token is ",
+    )
+
     @Test
     fun retainsEnglishGreekHeadingsListsLinksAndShortTerms() {
         assertEquals("Hello, world!", prepareSpeech("Hello, world!"))
@@ -178,6 +183,57 @@ class PrepareSpeechTest {
 
         val discussion = prepareSpeech("The password is required.")
         assertEquals("The password is required.", discussion)
+    }
+
+    @Test
+    fun dropsQuotedSecretAssignmentsAndSpokenSecretsIncludingTruncatedAndEscapedValues() {
+        val secret = "Synthetic placeholder. Not"
+        val bad = listOf("Synthetic", "placeholder", "quoted", "Not")
+        fun check(label: String, text: String, prose: String) {
+            assertTrue("$label prose", text.contains(prose))
+            assertFalse("$label leaked", bad.any { text.contains(it) })
+        }
+        for (marker in secretMarkers) for (quote in listOf('"', '\'')) {
+            val escaped = "Synthetic \\${quote}quoted\\${quote} placeholder"
+            check("complete", prepareSpeech("$marker$quote$secret$quote then continue."), "then continue.")
+            check("escaped", prepareSpeech("$marker$quote$escaped$quote then continue."), "then continue.")
+            check("truncated", prepareSpeech("$marker$quote$secret\nNext line."), "Next line.")
+            check("escaped truncated", prepareSpeech("$marker$quote$escaped\nNext line."), "Next line.")
+        }
+    }
+
+    @Test
+    fun quotedSecretPrefixesDoNotLeakAfterOpeningQuote() {
+        val bad = listOf("Synthetic", "placeholder", "Not")
+        for (marker in secretMarkers) for (quote in listOf('"', '\'')) {
+            val full = "${marker}${quote}Synthetic placeholder. Not${quote} Then continue."
+            assertTrue(prepareSpeech(full).contains("Then continue."))
+            for (end in marker.length + 1..full.length) {
+                val result = prepareSpeech(full.substring(0, end))
+                assertFalse("prefix $end leaked", bad.any { result.contains(it) })
+            }
+        }
+    }
+
+    @Test
+    fun dropsSpokenMultiWordCredentialsAndKeepsSafeOrKnownTokenProse() {
+        assertEquals("The password is required.", prepareSpeech("The password is required."))
+        assertEquals("The password is \"required\".", prepareSpeech("The password is \"required\"."))
+        for (quote in listOf('"', '\'')) {
+            val result = prepareSpeech("My password is ${quote}blue fox${quote} and more.")
+            assertTrue(result.contains("and more."))
+            assertFalse(result.contains("blue") || result.contains("fox"))
+        }
+        val known = prepareSpeech(
+            "Visible. api_key=\"sk-test-1234567890\" then continue.\n" +
+                "Also password=\"prefix sk-test-1234567890 suffix\" and finish.\n" +
+                "My password is \"sk-test-1234567890 suffix\" and proceed.\n" +
+                "Visible. api_key=sk-test-1234567890 then continue."
+        )
+        assertTrue(known.contains("then continue."))
+        assertTrue(known.contains("and finish."))
+        assertTrue(known.contains("and proceed."))
+        assertFalse(known.contains("sk-test") || known.contains("1234567890") || known.contains("prefix") || known.contains("suffix"))
     }
 
     @Test
