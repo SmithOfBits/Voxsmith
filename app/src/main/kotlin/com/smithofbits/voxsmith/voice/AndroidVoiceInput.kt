@@ -2,9 +2,11 @@ package com.smithofbits.voxsmith.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
@@ -21,6 +23,99 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
+ * Shared per-operation gates, intent construction, and user-facing error mapping for the
+ * on-device input paths. Both tap-to-listen and buffered recognition use the same configured
+ * on-device service and installed-language checks.
+ */
+internal object VoiceInputSupport {
+    const val LANGUAGE_UNSUPPORTED_MESSAGE =
+        "Voice input supports English (US), English (UK), and Greek."
+    const val ON_DEVICE_UNAVAILABLE_MESSAGE =
+        "On-device speech recognition is unavailable on this device. " +
+            "Install an on-device speech recognition service and language pack in Settings and try again."
+    const val ON_DEVICE_CREATE_FAILURE_MESSAGE =
+        "On-device speech recognition couldn't start. " +
+            "Install or enable an on-device speech recognition service in Settings and try again."
+    const val ON_DEVICE_START_FAILURE_MESSAGE =
+        "On-device speech recognition couldn't start. Try again."
+    const val SUPPORT_TIMEOUT_MESSAGE = "On-device speech recognition didn't respond. Try again."
+    const val CAPTURE_TIMEOUT_MESSAGE = "On-device speech recognition timed out. Try again."
+    const val PERMISSION_MESSAGE =
+        "Microphone permission is required for voice input. " +
+            "Allow microphone access in Settings and try again."
+
+    fun canonicalLanguage(language: String): String =
+        VoicePolicy.supportedLanguage(language) ?: throw VoiceFailure(LANGUAGE_UNSUPPORTED_MESSAGE)
+
+    fun installedLanguageMessage(language: String): String =
+        "On-device speech recognition for ${VoicePolicy.displayName(language)} isn't installed. " +
+            "Download the language in Settings and try again."
+
+    fun baseRecognitionIntent(canonicalLanguage: String): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, canonicalLanguage)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+
+    fun bufferedRecognitionIntent(
+        canonicalLanguage: String,
+        audioSource: ParcelFileDescriptor,
+    ): Intent = baseRecognitionIntent(canonicalLanguage).apply {
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioSource)
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, BufferedAudioPolicy.SAMPLE_RATE)
+        putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+    }
+
+    @Suppress("DEPRECATION")
+    fun isOnDeviceAvailable(context: Context): Boolean =
+        SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+
+    @Suppress("DEPRECATION")
+    fun createOnDeviceRecognizer(context: Context): SpeechRecognizer =
+        SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+
+    fun supportErrorMessage(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> PERMISSION_MESSAGE
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+            "On-device speech recognition for this language isn't installed. Download the language in Settings and try again."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+            "Speech recognition is busy. Wait a moment and try again."
+        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
+            "This device can't verify on-device speech recognition support. Install or enable it in Settings and try again."
+        else ->
+            "On-device speech recognition isn't ready. Install or enable it in Settings and try again."
+    }
+
+    fun recognitionErrorMessage(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> PERMISSION_MESSAGE
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+            "On-device speech recognition for this language isn't available. Download the language in Settings and try again."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+            "Speech recognition is busy. Wait a moment and try again."
+        SpeechRecognizer.ERROR_AUDIO ->
+            "Speech recognition couldn't use the microphone. Check that no other app is using it and try again."
+        SpeechRecognizer.ERROR_NETWORK,
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+        SpeechRecognizer.ERROR_SERVER,
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS ->
+            "On-device speech recognition is unavailable right now. Try again."
+        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
+            "This device can't verify on-device speech recognition support. Install or enable it in Settings and try again."
+        else ->
+            "Speech recognition stopped unexpectedly. Try again."
+    }
+}
+
+/**
  * On-device-only speech input. Each listen creates one fresh on-device recognizer and
  * destroys it through a single idempotent finish path on completion, error, timeout, stop,
  * or cancellation. onEnd fires only for the recognizer's real onEndOfSpeech callback.
@@ -34,17 +129,11 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
 
     override suspend fun listen(language: String, onEnd: () -> Unit): String =
         withContext(Dispatchers.Main.immediate) {
-            val canonical = VoicePolicy.supportedLanguage(language)
-                ?: throw VoiceFailure(
-                    "Voice input supports English (US), English (UK), and Greek."
-                )
+            val canonical = VoiceInputSupport.canonicalLanguage(language)
 
             active?.let { finish(it, Finish.Result("")) }
-            if (!isOnDeviceAvailable(appContext)) {
-                throw VoiceFailure(
-                    "On-device speech recognition is unavailable on this device. " +
-                        "Install an on-device speech recognition service and language pack in Settings and try again."
-                )
+            if (!VoiceInputSupport.isOnDeviceAvailable(appContext)) {
+                throw VoiceFailure(VoiceInputSupport.ON_DEVICE_UNAVAILABLE_MESSAGE)
             }
 
             suspendCancellableCoroutine<String> { continuation ->
@@ -59,12 +148,11 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
                 }
 
                 val recognizer = try {
-                    createOnDevice(appContext)
+                    VoiceInputSupport.createOnDeviceRecognizer(appContext)
                 } catch (e: Exception) {
                     fail(
                         operation,
-                        "On-device speech recognition couldn't start. " +
-                            "Install or enable an on-device speech recognition service in Settings and try again."
+                        VoiceInputSupport.ON_DEVICE_CREATE_FAILURE_MESSAGE
                     )
                     return@suspendCancellableCoroutine
                 }
@@ -76,20 +164,12 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
 
                 try {
                     recognizer.setRecognitionListener(recognitionListenerFor(operation))
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(
-                            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                        )
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, canonical)
-                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                    }
+                    val intent = VoiceInputSupport.baseRecognitionIntent(canonical)
                     operation.intent = intent
                     scheduleTimeout(
                         operation,
                         VoicePolicy.SUPPORT_CHECK_TIMEOUT_MS,
-                        "On-device speech recognition didn't respond. Try again."
+                        VoiceInputSupport.SUPPORT_TIMEOUT_MESSAGE
                     )
                     recognizer.checkRecognitionSupport(
                         intent,
@@ -97,7 +177,7 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
                         supportCallbackFor(operation)
                     )
                 } catch (e: Exception) {
-                    fail(operation, "On-device speech recognition couldn't start. Try again.")
+                    fail(operation, VoiceInputSupport.ON_DEVICE_START_FAILURE_MESSAGE)
                 }
             }
         }
@@ -127,9 +207,7 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
         if (!VoicePolicy.installedSupportsLocale(installed, operation.language)) {
             fail(
                 operation,
-                "On-device speech recognition for " +
-                    "${VoicePolicy.displayName(operation.language)} isn't installed. " +
-                    "Download the language in Settings and try again."
+                VoiceInputSupport.installedLanguageMessage(operation.language)
             )
             return
         }
@@ -137,7 +215,7 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
         val recognizer = operation.recognizer
         val intent = operation.intent
         if (recognizer == null || intent == null) {
-            fail(operation, "On-device speech recognition couldn't start. Try again.")
+            fail(operation, VoiceInputSupport.ON_DEVICE_START_FAILURE_MESSAGE)
             return
         }
 
@@ -145,14 +223,10 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
         try {
             recognizer.startListening(intent)
         } catch (e: SecurityException) {
-            fail(
-                operation,
-                "Microphone permission is required for voice input. " +
-                    "Allow microphone access in Settings and try again."
-            )
+            fail(operation, VoiceInputSupport.PERMISSION_MESSAGE)
             return
         } catch (e: Exception) {
-            fail(operation, "On-device speech recognition couldn't start. Try again.")
+            fail(operation, VoiceInputSupport.ON_DEVICE_START_FAILURE_MESSAGE)
             return
         }
 
@@ -160,7 +234,7 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
             scheduleTimeout(
                 operation,
                 VoicePolicy.CAPTURE_TIMEOUT_MS,
-                "On-device speech recognition timed out. Try again."
+                VoiceInputSupport.CAPTURE_TIMEOUT_MESSAGE
             )
         }
     }
@@ -168,7 +242,7 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
     private fun handleSupportError(operation: ListenOperation, error: Int) {
         if (!isCurrent(operation) || operation.supportChecked) return
         operation.supportChecked = true
-        fail(operation, supportErrorMessage(error))
+        fail(operation, VoiceInputSupport.supportErrorMessage(error))
     }
 
     private fun recognitionListenerFor(operation: ListenOperation): RecognitionListener =
@@ -202,7 +276,7 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
                         finish(operation, Finish.Result(""))
-                    else -> fail(operation, recognitionErrorMessage(error))
+                    else -> fail(operation, VoiceInputSupport.recognitionErrorMessage(error))
                 }
             }
         }
@@ -253,49 +327,6 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
     private fun onMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
     }
-
-    private fun recognitionErrorMessage(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-            "Microphone permission is required for voice input. Allow microphone access in Settings and try again."
-        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-            "On-device speech recognition for this language isn't available. Download the language in Settings and try again."
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-            "Speech recognition is busy. Wait a moment and try again."
-        SpeechRecognizer.ERROR_AUDIO ->
-            "Speech recognition couldn't use the microphone. Check that no other app is using it and try again."
-        SpeechRecognizer.ERROR_NETWORK,
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-        SpeechRecognizer.ERROR_SERVER,
-        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS ->
-            "On-device speech recognition is unavailable right now. Try again."
-        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
-            "This device can't verify on-device speech recognition support. Install or enable it in Settings and try again."
-        else ->
-            "Speech recognition stopped unexpectedly. Try again."
-    }
-
-    private fun supportErrorMessage(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-            "Microphone permission is required for voice input. Allow microphone access in Settings and try again."
-        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-            "On-device speech recognition for this language isn't installed. Download the language in Settings and try again."
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-            "Speech recognition is busy. Wait a moment and try again."
-        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
-            "This device can't verify on-device speech recognition support. Install or enable it in Settings and try again."
-        else ->
-            "On-device speech recognition isn't ready. Install or enable it in Settings and try again."
-    }
-
-    @Suppress("DEPRECATION")
-    private fun createOnDevice(context: Context): SpeechRecognizer =
-        SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-
-    @Suppress("DEPRECATION")
-    private fun isOnDeviceAvailable(context: Context): Boolean =
-        SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
 
     private sealed interface Finish {
         data class Result(val text: String) : Finish

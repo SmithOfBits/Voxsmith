@@ -30,6 +30,8 @@ internal class ReplyPlayback(
     private var onCompleted: (() -> Unit)? = null
     private var onFailed: ((VoiceFailure) -> Unit)? = null
     private var started = false
+    private var playbackStarted = false
+    private var pausedForInterruption = false
     private var released = false
 
     /**
@@ -82,10 +84,91 @@ internal class ReplyPlayback(
         }
     }
 
+    /**
+     * Pauses the real player for interruption monitoring. Returns false before playback has
+     * actually started, after completion or release, or when the player refuses to pause.
+     * Repeated pauses while already paused are idempotent successes.
+     */
+    fun pauseForInterruption(): Boolean {
+        if (released || !playbackStarted) return false
+        if (pausedForInterruption) return true
+        val current = player ?: return false
+        return try {
+            if (!current.isPlaying) return false
+            current.pause()
+            pausedForInterruption = true
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Resumes the same paused player after an interruption. Never restarts completed or
+     * released audio and never invokes [onStarted] again. [beforePlayback] runs first so an
+     * idle communication mode/route is reasserted, and the current player is rechecked before
+     * resuming. If the player cannot resume, it fails visibly instead of leaving playback
+     * waiting indefinitely.
+     */
+    fun resumeAfterInterruption(): Boolean {
+        if (released || !playbackStarted || !pausedForInterruption) return false
+        val current = player
+        if (current == null) {
+            pausedForInterruption = false
+            fail(VoiceFailure(PLAYBACK_ERROR))
+            return false
+        }
+        return try {
+            beforePlayback()
+            if (released) return false
+            if (!pausedForInterruption || player !== current) {
+                pausedForInterruption = false
+                fail(VoiceFailure(PLAYBACK_ERROR))
+                return false
+            }
+            current.start()
+            pausedForInterruption = false
+            true
+        } catch (e: Exception) {
+            pausedForInterruption = false
+            fail(e as? VoiceFailure ?: VoiceFailure(PLAYBACK_ERROR))
+            false
+        }
+    }
+
+    /** Real player position in ms after playback started; null when unavailable or released. */
+    fun positionMs(): Int? {
+        if (released || !playbackStarted) return null
+        val current = player ?: return null
+        return try {
+            current.currentPosition.coerceAtLeast(0)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Returns a duplicate of the synthesized RAM sink for reference extraction once playback
+     * has actually started. Callers must close it; reads should use explicit offsets (pread)
+     * so the shared file offset is not disturbed.
+     */
+    fun referenceSource(): ParcelFileDescriptor? {
+        if (released || !playbackStarted) return null
+        val currentSink = sink ?: return null
+        return try {
+            val fd = currentSink.fileDescriptor
+            if (!fd.valid()) return null
+            ParcelFileDescriptor.dup(fd)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** Releases the player and closes the sink; safe to call repeatedly. */
     fun release() {
         if (released) return
         released = true
+        pausedForInterruption = false
         onCompleted = null
         onFailed = null
         player?.let { runCatching { it.release() } }
@@ -96,11 +179,12 @@ internal class ReplyPlayback(
 
     private fun handlePrepared(mp: MediaPlayer) {
         val currentPlayer = player
-        if (released || currentPlayer == null || currentPlayer !== mp) return
+        if (released || playbackStarted || currentPlayer == null || currentPlayer !== mp) return
         try {
             beforePlayback()
-            if (released || player !== currentPlayer) return
+            if (released || playbackStarted || player !== currentPlayer) return
             currentPlayer.start()
+            playbackStarted = true
             onStarted()
         } catch (e: Exception) {
             fail(e as? VoiceFailure ?: VoiceFailure(PLAYBACK_START_ERROR))

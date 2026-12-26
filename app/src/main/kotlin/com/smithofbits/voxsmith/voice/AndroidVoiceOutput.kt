@@ -8,6 +8,7 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.smithofbits.voxsmith.core.InterruptionListener
 import com.smithofbits.voxsmith.core.TurnTiming
 import com.smithofbits.voxsmith.core.VoiceFailure
 import com.smithofbits.voxsmith.core.VoiceOutput
@@ -72,6 +73,10 @@ class AndroidVoiceOutput(
     private var activeInit: InitOperation? = null
     private var activeSynthesis: SynthesisOperation? = null
     private var speechQueue: SpeechQueue? = null
+    private var interruptionListener: InterruptionListener? = null
+    private var interruption: AndroidInterruption? = null
+    private var playingChunk: AndroidSpeechChunk? = null
+    private var playingPlayback: ReplyPlayback? = null
 
     private val progressListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
@@ -242,7 +247,62 @@ class AndroidVoiceOutput(
     override fun stop() {
         onMain {
             speechQueue?.stop()
+            playingChunk = null
+            playingPlayback = null
+            interruptionListener = null
+            closeInterruption(resume = false)
         }
+    }
+
+    override fun setInterruption(listener: InterruptionListener?) {
+        onMain {
+            val next = listener
+            if (next == null) {
+                if (interruptionListener == null && interruption == null) return@onMain
+                interruptionListener = null
+                closeInterruption(resume = true)
+                return@onMain
+            }
+            if (next === interruptionListener && interruption != null) return@onMain
+            if (next !== interruptionListener) {
+                closeInterruption(resume = true)
+                interruptionListener = next
+            }
+            if (interruption == null) {
+                val created = runCatching { AndroidInterruption(appContext, next) }.getOrNull()
+                    ?: return@onMain
+                interruption = created
+                val chunk = playingChunk
+                val playback = playingPlayback
+                if (chunk != null && playback != null &&
+                    chunk.activePlaybackForInterruption() === playback
+                ) {
+                    runCatching { created.start(playback, chunk.text) }
+                }
+            }
+        }
+    }
+
+    private fun closeInterruption(resume: Boolean) {
+        val current = interruption
+        interruption = null
+        if (current != null) runCatching { current.close(resume) }
+    }
+
+    private fun onPlaybackStarted(chunk: AndroidSpeechChunk) {
+        val playback = chunk.activePlaybackForInterruption() ?: return
+        playingChunk = chunk
+        playingPlayback = playback
+        val monitoring = interruption ?: return
+        runCatching { monitoring.start(playback, chunk.text) }
+    }
+
+    private fun onPlaybackFinished(chunk: AndroidSpeechChunk, playback: ReplyPlayback) {
+        if (playingChunk !== chunk || playingPlayback !== playback) return
+        playingChunk = null
+        playingPlayback = null
+        val monitoring = interruption ?: return
+        runCatching { monitoring.finish(playback) }
     }
 
     override fun close() {
@@ -254,6 +314,10 @@ class AndroidVoiceOutput(
             init?.finished = true
             init?.tts = null
             speechQueue?.stop()
+            playingChunk = null
+            playingPlayback = null
+            interruptionListener = null
+            closeInterruption(resume = false)
             activeSynthesis?.let {
                 finishSynthesis(it, cancelEngine = true, cancelContinuation = true)
             }
@@ -432,7 +496,7 @@ class AndroidVoiceOutput(
     }
 
     private inner class AndroidSpeechChunk(
-        private val text: String,
+        val text: String,
         private val timing: TurnTiming,
     ) : SpeechChunk {
         private val utteranceId = "voxsmith-tts-${utteranceCounter.incrementAndGet()}"
@@ -442,6 +506,9 @@ class AndroidVoiceOutput(
         private var synthesized = false
         private var released = false
 
+        fun activePlaybackForInterruption(): ReplyPlayback? =
+            if (released) null else playback
+
         override suspend fun synthesize() {
             if (released) throw CancellationException("Speech playback was canceled.")
             if (!prepared) throw VoiceFailure("Speech output isn't ready yet. Try again.")
@@ -449,7 +516,10 @@ class AndroidVoiceOutput(
             val checkRoute = beforePlayback
             val reply = ReplyPlayback(
                 attributes = communicationAttributes,
-                onStarted = { timing.mark(TurnTiming.Point.FIRST_PLAY) },
+                onStarted = {
+                    timing.mark(TurnTiming.Point.FIRST_PLAY)
+                    onPlaybackStarted(this@AndroidSpeechChunk)
+                },
                 beforePlayback = {
                     val continuation = playContinuation
                     if (released || continuation == null || !continuation.isActive) {
@@ -527,7 +597,12 @@ class AndroidVoiceOutput(
                 playContinuation = continuation
                 continuation.invokeOnCancellation {
                     onMain {
-                        playback?.release()
+                        val current = playback
+                        if (current != null) {
+                            if (playback === current) playback = null
+                            current.release()
+                            onPlaybackFinished(this@AndroidSpeechChunk, current)
+                        }
                         if (playContinuation === continuation) playContinuation = null
                     }
                 }
@@ -538,12 +613,14 @@ class AndroidVoiceOutput(
                 reply.start(
                     onCompleted = {
                         timing.mark(TurnTiming.Point.LAST_PLAY)
+                        onPlaybackFinished(this@AndroidSpeechChunk, reply)
                         if (continuation.isActive) {
                             if (playContinuation === continuation) playContinuation = null
                             continuation.resume(Unit)
                         }
                     },
                     onFailed = { failure ->
+                        onPlaybackFinished(this@AndroidSpeechChunk, reply)
                         if (continuation.isActive) {
                             if (playContinuation === continuation) playContinuation = null
                             continuation.resumeWithException(failure)
@@ -562,9 +639,13 @@ class AndroidVoiceOutput(
             synthesis = null
             val continuation = playContinuation
             playContinuation = null
-            if (continuation != null && continuation.isActive) continuation.cancel()
-            playback?.release()
+            val reply = playback
             playback = null
+            if (continuation != null && continuation.isActive) continuation.cancel()
+            if (reply != null) {
+                reply.release()
+                onPlaybackFinished(this, reply)
+            }
         }
     }
 

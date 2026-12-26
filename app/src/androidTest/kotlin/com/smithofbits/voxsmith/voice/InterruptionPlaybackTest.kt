@@ -1,0 +1,434 @@
+package com.smithofbits.voxsmith.voice
+
+import android.app.Instrumentation
+import android.media.AudioAttributes
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.smithofbits.voxsmith.core.VoiceFailure
+import java.io.FileDescriptor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * API 37 emulator checks for interruption playback control on silent memfd WAV data.
+ * These checks prove player pause/resume, route re-checks, and reference extraction behavior
+ * only; they do not establish audibility or physical-device routing.
+ */
+@RunWith(AndroidJUnit4::class)
+class InterruptionPlaybackTest {
+    private class Probe {
+        val startedCount = AtomicInteger()
+        val completedCount = AtomicInteger()
+        val failedCount = AtomicInteger()
+        val failed = AtomicReference<VoiceFailure?>()
+        val beforePlaybackCount = AtomicInteger()
+        val startedAt = AtomicLong()
+        val completedAt = AtomicLong()
+    }
+
+    private class Started(
+        val playback: ReplyPlayback,
+        val fd: FileDescriptor,
+    )
+
+    @Before
+    fun emulatorOnly() = assumeTrue("API 37 emulator only", Build.VERSION.SDK_INT == 37 && isEmulator())
+
+    @Test
+    fun pauseAndResumeKeepPlayerPositionRouteCheckAndSingleStartCallback() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 4)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            assertNull(probe.failed.get())
+            assertEquals("Initial route check", 1, probe.beforePlaybackCount.get())
+            assertTrue("Playback should advance", waitUntil(inst, 4_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 1_500
+            })
+
+            val beforePause = requireNotNull(positionMs(inst, started.playback))
+            assertTrue("Pause should succeed", pause(inst, started.playback))
+            val pausedAt = requireNotNull(positionMs(inst, started.playback))
+            assertTrue("Pause must not reset position", pausedAt >= beforePause)
+            assertTrue("Repeated pause should remain idempotent", pause(inst, started.playback))
+            Thread.sleep(350)
+            val stillPaused = requireNotNull(positionMs(inst, started.playback))
+            assertTrue(
+                "Paused position drifted from $pausedAt to $stillPaused",
+                kotlin.math.abs(stillPaused - pausedAt) <= 100,
+            )
+            assertEquals("Paused audio must not complete", 0, probe.completedCount.get())
+            assertEquals("Pause must not rerun route check", 1, probe.beforePlaybackCount.get())
+
+            assertTrue("Resume should succeed", resume(inst, started.playback))
+            assertEquals("Resume must rerun guarded route check", 2, probe.beforePlaybackCount.get())
+            assertEquals("Resume must not duplicate start callback", 1, probe.startedCount.get())
+            assertFalse("Repeated resume must not start again", resume(inst, started.playback))
+            val advanced = waitUntil(inst, 1_000) {
+                (positionMs(inst, started.playback) ?: -1) > pausedAt
+            }
+            assertTrue("Resume must continue from paused position $pausedAt without restarting", advanced)
+            val resumedAt = requireNotNull(positionMs(inst, started.playback))
+            assertTrue("Resumed position must not move backwards", resumedAt >= pausedAt)
+            assertEquals("Resume must still keep one start callback", 1, probe.startedCount.get())
+
+            assertTrue("Playback should complete", waitUntil(inst, 6_000) {
+                probe.completedCount.get() > 0 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            assertNull(probe.failed.get())
+            assertEquals("Completion should be delivered once", 1, probe.completedCount.get())
+            assertEquals("Start should not be duplicated", 1, probe.startedCount.get())
+            assertFalse("Completed playback cannot pause", pause(inst, started.playback))
+            assertFalse("Completed playback cannot resume", resume(inst, started.playback))
+            assertNull("Completed playback has no position", positionMs(inst, started.playback))
+            val lateSource = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Completed playback has no reference source", lateSource)
+            lateSource?.close()
+            Thread.sleep(150)
+            assertEquals("Late completion must not duplicate", 1, probe.completedCount.get())
+            assertEquals("Route check must not run late", 2, probe.beforePlaybackCount.get())
+        } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun resumeRouteFailureFailsPlaybackVisiblyInsteadOfHanging() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val routeFailure = VoiceFailure("Call audio route was lost")
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3) { count ->
+                if (count >= 2) throw routeFailure
+            }
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail initially", 0, probe.failedCount.get())
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("Pause should succeed", pause(inst, started.playback))
+            assertFalse("Resume should fail visibly", resume(inst, started.playback))
+            assertEquals("Route failure should fail playback once", 1, probe.failedCount.get())
+            assertSame("Route failure should be preserved", routeFailure, probe.failed.get())
+            assertEquals("Failed playback must not complete", 0, probe.completedCount.get())
+            assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertNull("Failed playback releases position", positionMs(inst, started.playback))
+            val source = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Failed playback releases reference source", source)
+            source?.close()
+            assertFalse("Failed playback cannot resume", resume(inst, started.playback))
+            Thread.sleep(150)
+            assertEquals("Failure must not be delivered twice", 1, probe.failedCount.get())
+        } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun releaseWhilePausedNeverResumesOrDeliversLateCallbacks() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("Pause should succeed", pause(inst, started.playback))
+            assertNotNull("Paused playback has a position", positionMs(inst, started.playback))
+            onMain(inst) { started.playback.release() }
+            assertFalse("Released sink should close", started.fd.valid())
+            assertNull("Released playback has no position", positionMs(inst, started.playback))
+            val source = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Released playback has no reference source", source)
+            source?.close()
+            assertFalse("Released playback cannot pause", pause(inst, started.playback))
+            assertFalse("Released playback cannot resume", resume(inst, started.playback))
+            onMain(inst) { started.playback.release() }
+            onMain(inst) {
+                started.playback.start(
+                    onCompleted = { probe.completedCount.incrementAndGet() },
+                    onFailed = { probe.failedCount.incrementAndGet() },
+                )
+            }
+            Thread.sleep(400)
+            assertEquals("Start must not repeat", 1, probe.startedCount.get())
+            assertEquals("Released playback must not complete", 0, probe.completedCount.get())
+            assertEquals("Released playback must not fail", 0, probe.failedCount.get())
+            assertNull(probe.failed.get())
+            assertEquals("Release must not rerun route check", 1, probe.beforePlaybackCount.get())
+        } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun preStartActionsAreUnavailableAndReleaseBeforeStartStaysInert() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        var run: Started? = null
+        try {
+            val started = createPlayback(inst, probe, seconds = 1)
+            run = started
+            assertFalse("Pre-start pause must fail", pause(inst, started.playback))
+            assertFalse("Pre-start resume must fail", resume(inst, started.playback))
+            assertNull("Pre-start position must be unavailable", positionMs(inst, started.playback))
+            val source = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Pre-start reference source must be unavailable", source)
+            source?.close()
+            onMain(inst) { started.playback.release() }
+            assertFalse("Released sink should close", started.fd.valid())
+            onMain(inst) {
+                started.playback.start(
+                    onCompleted = { probe.completedCount.incrementAndGet() },
+                    onFailed = { probe.failedCount.incrementAndGet() },
+                )
+            }
+            Thread.sleep(150)
+            assertEquals("Released playback must not start", 0, probe.startedCount.get())
+            assertEquals("Released playback must not complete", 0, probe.completedCount.get())
+            assertEquals("Released playback must not fail", 0, probe.failedCount.get())
+            assertFalse("Released playback cannot pause", pause(inst, started.playback))
+            assertFalse("Released playback cannot resume", resume(inst, started.playback))
+            assertNull("Released playback has no position", positionMs(inst, started.playback))
+            val late = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Released playback has no reference source", late)
+            late?.close()
+        } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun referenceSourceDuplicatesStartedMemfdAndUnsupportedWavIsRejected() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            val reference = onMain(inst) { started.playback.referenceSource() }
+            assertNotNull("Started playback should expose a reference source", reference)
+            val ref = requireNotNull(reference)
+            try {
+                assertTrue("Reference duplicate should be valid", ref.fileDescriptor.valid())
+                val first = requireNotNull(readPlaybackReference(ref))
+                assertEquals("Three seconds at 8 kHz resample to 16 kHz", 48_000, first.size)
+                assertTrue("Silent reference should stay silent", first.all { it.toInt() == 0 })
+                val second = requireNotNull(readPlaybackReference(ref))
+                assertArrayEquals("Repeated extraction should match", first, second)
+                assertTrue("Reading reference must not close owner sink", started.fd.valid())
+            } finally {
+                ref.close()
+            }
+            assertTrue("Closing duplicate must not close owner sink", started.fd.valid())
+            onMain(inst) { started.playback.release() }
+            assertFalse("Owner sink should close on release", started.fd.valid())
+            val late = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Released playback has no reference source", late)
+            late?.close()
+
+            verifyUnsupportedReference("float WAV", unsupportedFloatWav())
+            verifyUnsupportedReference("garbage", "not a wave file".toByteArray())
+            verifyUnsupportedReference(
+                "truncated WAV",
+                silentWavBytes(seconds = 1).copyOf(44 + 10),
+            )
+        } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    private fun verifyUnsupportedReference(name: String, bytes: ByteArray) {
+        val memfd = createMemfd("voxsmith-ref")
+        try {
+            writeAll(memfd, bytes)
+            assertNull("$name must be rejected", readPlaybackReference(memfd))
+            assertTrue("$name must leave the owner open", memfd.fileDescriptor.valid())
+        } finally {
+            memfd.close()
+        }
+    }
+
+    private fun startPlayback(
+        inst: Instrumentation,
+        probe: Probe,
+        seconds: Int,
+        onBeforePlayback: (Int) -> Unit = { _ -> },
+    ): Started {
+        val created = createPlayback(inst, probe, seconds, onBeforePlayback)
+        onMain(inst) {
+            created.playback.start(
+                onCompleted = {
+                    probe.completedAt.set(SystemClock.uptimeMillis())
+                    probe.completedCount.incrementAndGet()
+                },
+                onFailed = { failure ->
+                    probe.failed.set(failure)
+                    probe.failedCount.incrementAndGet()
+                },
+            )
+        }
+        return created
+    }
+
+    private fun createPlayback(
+        inst: Instrumentation,
+        probe: Probe,
+        seconds: Int,
+        onBeforePlayback: (Int) -> Unit = { _ -> },
+    ): Started {
+        lateinit var playback: ReplyPlayback
+        lateinit var fd: FileDescriptor
+        inst.runOnMainSync {
+            playback = ReplyPlayback(
+                attributes = communicationAttributes(),
+                onStarted = {
+                    probe.startedAt.set(SystemClock.uptimeMillis())
+                    probe.startedCount.incrementAndGet()
+                },
+                beforePlayback = {
+                    val count = probe.beforePlaybackCount.incrementAndGet()
+                    onBeforePlayback(count)
+                },
+            )
+            val sink = requireNotNull(playback.openSink())
+            writeSilentWav(sink, seconds)
+            fd = sink.fileDescriptor
+        }
+        return Started(playback, fd)
+    }
+
+    private fun pause(inst: Instrumentation, playback: ReplyPlayback): Boolean =
+        onMain(inst) { playback.pauseForInterruption() }
+
+    private fun resume(inst: Instrumentation, playback: ReplyPlayback): Boolean =
+        onMain(inst) { playback.resumeAfterInterruption() }
+
+    private fun positionMs(inst: Instrumentation, playback: ReplyPlayback): Int? =
+        onMain(inst) { playback.positionMs() }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> onMain(inst: Instrumentation, block: () -> T): T {
+        val value = AtomicReference<Any?>()
+        val failure = AtomicReference<Throwable?>()
+        inst.runOnMainSync {
+            try {
+                value.set(block())
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }
+        failure.get()?.let { throw it }
+        return value.get() as T
+    }
+
+    private fun cleanup(inst: Instrumentation, started: Started?) {
+        inst.runOnMainSync {
+            runCatching { started?.playback?.release() }
+        }
+        inst.waitForIdleSync()
+    }
+
+    private fun communicationAttributes(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    private fun createMemfd(name: String): ParcelFileDescriptor {
+        val raw = Os.memfd_create(name, OsConstants.MFD_CLOEXEC)
+        return try {
+            ParcelFileDescriptor.dup(raw)
+        } finally {
+            Os.close(raw)
+        }
+    }
+
+    private fun writeSilentWav(sink: ParcelFileDescriptor, seconds: Int) {
+        writeAll(sink, silentWavBytes(seconds))
+    }
+
+    private fun writeAll(sink: ParcelFileDescriptor, bytes: ByteArray) {
+        val fd = sink.fileDescriptor
+        var offset = 0
+        while (offset < bytes.size) {
+            val written = Os.write(fd, bytes, offset, bytes.size - offset)
+            if (written <= 0) error("short test write")
+            offset += written
+        }
+    }
+
+    private fun silentWavBytes(seconds: Int): ByteArray {
+        val dataBytes = seconds * 16_000
+        return ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+            .put("RIFF".toByteArray()).putInt(36 + dataBytes).put("WAVE".toByteArray())
+            .put("fmt ".toByteArray()).putInt(16).putShort(1.toShort()).putShort(1.toShort())
+            .putInt(8_000).putInt(16_000).putShort(2.toShort()).putShort(16.toShort())
+            .put("data".toByteArray()).putInt(dataBytes).array()
+    }
+
+    private fun unsupportedFloatWav(): ByteArray {
+        val dataBytes = 16
+        return ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+            .put("RIFF".toByteArray()).putInt(36 + dataBytes).put("WAVE".toByteArray())
+            .put("fmt ".toByteArray()).putInt(16)
+            .putShort(3.toShort()).putShort(1.toShort())
+            .putInt(16_000).putInt(64_000)
+            .putShort(4.toShort()).putShort(32.toShort())
+            .put("data".toByteArray()).putInt(dataBytes).array()
+    }
+
+    private fun waitUntil(inst: Instrumentation, timeoutMs: Long, condition: () -> Boolean): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        do {
+            inst.waitForIdleSync()
+            if (condition()) return true
+            if (SystemClock.uptimeMillis() >= deadline) return false
+            Thread.sleep(25)
+        } while (true)
+    }
+
+    private fun isEmulator(): Boolean =
+        Build.HARDWARE.contains("ranchu") || Build.HARDWARE.contains("goldfish") ||
+            Build.FINGERPRINT.contains("generic", true) ||
+            Build.FINGERPRINT.contains("emulator", true) ||
+            Build.DEVICE.contains("emu") || Build.PRODUCT.contains("sdk")
+}
