@@ -1,58 +1,66 @@
-# Voxsmith v0.2.0
+# Voxsmith v0.3.0
 
-Voxsmith is an independent native Android voice client for OpenCode V2. It connects to one HTTPS OpenCode server, lets you choose a session, and runs a hands-free voice call: Android speech recognition turns your speech into a prompt, and Android TTS speaks the answer after OpenCode settles the turn, or can start early from confirmed snapshots on eligible tool-free turns when **Streaming responses** is enabled. Voxsmith is a single `:app` Android project and has no affiliation with Anomaly or OpenCode.
+Voxsmith is an independent native Android voice client for OpenCode V2. It connects to one HTTPS OpenCode server, lets you choose a session, and runs a hands-free voice call: Android speech recognition turns your speech into a prompt, and Android TTS reads the answer. Voxsmith is a single `:app` Android project and has no affiliation with Anomaly or OpenCode.
 
 ## What it does
 
 - Connects to an OpenCode v2.6.7 server over HTTPS using a password or a one-time pairing code.
-- Lists available sessions with title and `location.directory` so you can pick the project; paging loads more sessions.
-- Prepares call audio, listens with on-device speech recognition, sends non-blank prompts with a client `msg_...` ID, and can run multiple automatic turns per call. Empty captures retry with 500 ms then 1 s pacing; three consecutive empty captures auto-mute with a hint to Unmute while the call and audio stay active. An actionable speech-provider `VoiceFailure` ends the call immediately. After playback, a 250 ms settling delay precedes listening again.
-- Waits for the durable `idle` message and reads final assistant text from message history, validating the prompt acknowledgement (`id`, `sessionID`, `type`). `speech.prepareSpeech` applies heuristic cleaning of Markdown, code, URLs, and obvious marker patterns before TTS reads it; model prose can still contain sensitive content that gets spoken. Voxsmith never sends stored credentials to speech.
-- **Streaming responses** in Settings defaults on for new settings and for upgrades missing the key, honors an explicit off choice, and applies to the next call; ordinary tool-capable turns still settle from durable history. When on, Voxsmith may start speaking early only for a single unambiguous tool-free step on a verified OpenCode v2.6.7 server after message snapshots and a read-only live tool check confirm there are no tools. It never reads raw SSE text deltas or changes server configuration; normal tool-capable sessions still wait for completion, even when a turn ultimately uses no tool. The transcript is final: if later text conflicts with speech already started, Voxsmith may suppress the remaining audio rather than guess or replay, and audio already played cannot be retracted. See [protocol.md](docs/protocol.md) and [architecture.md](docs/architecture.md) for eligibility and behavior.
-- Tap the indicator during a call to inspect the current or last reply. **Streaming** means playback started before Voxsmith observed completion; **Settled** means it started at or after completion. Times start at prompt submission, and tool availability is shown separately from observed tool use.
-- Supports Mute, **Stop speaking**, audio route selection, and **End**. Mute only closes the microphone and keeps it muted until Unmute; it does not stop audio. **Stop speaking** stops local playback and suppresses further speech for that turn; if OpenCode is still busy, Voxsmith will not listen again until the remote turn is idle and the 250 ms settle passes. Neither action cancels remote work. Permission and question/form prompts persist until you explicitly answer them or resolve them in OpenCode.
-- Stores no raw audio. The active transcript keeps the latest 100 lines in memory only for the current call, while settings, selected-session metadata, and the credential are sealed with Android Keystore AES-GCM in app-private storage. OpenCode keeps server-side session history.
+- Lists sessions with title and directory so you can pick the project; paging loads more sessions.
+- Runs multiple automatic voice turns per call after you press **Start call**. Empty captures retry briefly; three in a row auto-mute with an Unmute hint while the call stays active. Actionable speech-provider failures end the call immediately. After playback, a 250 ms pause precedes listening again.
+- Reads the final reply from OpenCode's saved message history and cleans obvious Markdown, code, URLs, and markers before speaking. Cleaning is heuristic: model prose can still contain sensitive content that is read aloud. Stored credentials are never passed to speech.
+- **Streaming responses** (on by default, applied to the next call): on eligible simple tool-free replies from a verified v2.6.7 server, Voxsmith may start speaking from confirmed partial text before the reply finishes. Tool-using sessions still wait for the final reply. The final reply is authoritative: later conflicting text can silence remaining speech, but audio already played cannot be taken back. Details and eligibility limits are in [protocol.md](docs/protocol.md) and [architecture.md](docs/architecture.md).
+- **Natural interruption** (optional, off by default, applied to the next call): lets you speak during playback to stop the reply and queue a follow-up. See below and [architecture.md](docs/architecture.md).
+- Tap the playback indicator during a call to inspect the current or last reply, including whether playback started early (**Streaming**) or at/after completion (**Settled**), and, when enabled, interruption details in memory.
+
+## Natural interruption (optional, default off)
+
+Turn on **Natural interruption** in **Settings** before starting a call; it applies to the next call.
+
+- **Routes:** works only on an active, unmuted call using a built-in earpiece or speaker. Choose **Phone** (earpiece) or **Speaker** in the active call. Wired, Bluetooth, car, USB, and unsupported routes or speech providers stay on the manual **Stop speaking** flow; do not assume every provider or route works.
+- **Microphone during playback:** while monitoring, Voxsmith temporarily listens during playback, so Android's microphone privacy indicator may appear. Capture stays in RAM only, is never written to disk or logs, is zeroed after use, and the microphone capture is released before on-device recognition runs on the buffered audio.
+- **Reversible pause:** when speech looks likely, playback pauses on the same player. If the candidate is blank, rejected locally, or matches the reply (echo/transcript veto), the same player resumes from where it paused; retries are bounded. Only a confirmed recognition stops the whole local reply once.
+- **What it needs:** effective echo cancellation on the device/route and an installed on-device recognizer that accepts buffered input. Weak echo removal can cause echo or false candidates (which should reject and resume). If the recognizer does not confirm it consumed enough buffered audio, Voxsmith disables Natural interruption for the rest of that call and the playback indicator shows why; manual **Stop speaking** still works, and a new call can try again. Short words are still frequently missed, even with a narrow fallback for very brief commands, and words spoken at the exact start of playback may be missed.
+- **Queued follow-up:** at most one recognized follow-up is held in memory and sent once only after the current reply reaches settled idle and readiness checks pass; it is never retried. **End**, genuine backgrounding, audio loss, or a call error drops pending text. After a confirmed interruption, **Stop speaking** is unavailable and cannot revoke the accepted follow-up; end or leave the call to clear it.
+- **Explicit controls:** permission and question/form requests persist until you answer them explicitly or resolve them in OpenCode. Voxsmith never interrupts the remote session or cancels server-side work.
+
+## Controls
+
+- **Mute** closes the microphone and interruption monitor until **Unmute**; it does not stop current audio.
+- **Stop speaking** stops local playback and suppresses further speech for that turn. The call and audio ownership stay active; if remote work is still running, Voxsmith waits for idle, audio drain, and the 250 ms settle before listening again. It works even when Natural interruption is off or unavailable, and it cannot cancel remote work or revoke an accepted follow-up.
+- **Phone / Speaker / audio route** can be selected during an active call.
+- **End** ends the call: capture, playback, monitoring, queued text, turn observation, and call audio stop, and late updates are discarded. Genuine backgrounding or exit does the same; rotation and other configuration changes keep the call. There is no background service or automatic microphone restart after process death. OpenCode may keep working.
 
 ## Requirements
 
 - Android 13 or newer (API 33+; target API 37).
-- On-device local speech recognition installed for the chosen language: `en-US`, `en-GB`, or `el-GR`. Also install an offline TTS voice for that language in Android settings.
-- An HTTPS OpenCode v2.6.7 origin reachable by the phone. Plain HTTP and server discovery are unsupported.
-- On a normal Android device, the origin needs a system-trusted certificate and matching hostname. A TLS-terminating proxy must forward SSE (`/api/event`) streaming and the `Authorization` header, and redact `/auth/connect/<code>` from access logs.
-- On Android 17, LAN origins require the near-device/local-network permission. Use the optional **Allow LAN** button when needed.
-- Platform trust note: `SpeechRecognizer` and `TextToSpeech` are system or OEM-installed services. Voxsmith requests on-device recognition and offline voices through Android APIs, while service updates, settings, behavior, and any service-level network activity remain outside app control. Availability, latency, and Greek quality vary by device.
+- On-device local speech recognition installed for `en-US`, `en-GB`, or `el-GR`, plus an offline TTS voice for that language in Android settings.
+- A reachable HTTPS OpenCode v2.6.7 origin. Plain HTTP and server discovery are unsupported.
+- A normal Android device needs a system-trusted certificate with a matching hostname. A TLS-terminating proxy must forward SSE (`/api/event`) streaming and `Authorization`, and redact `/auth/connect/<code>` from access logs.
+- On Android 17, LAN origins require the local-network permission; use the optional **Allow LAN** button when needed.
+- Natural interruption requires a built-in earpiece/speaker route and microphone on a supported device/provider. It requests Android echo/noise cancellation on the call audio path but does not assume it activates or works; other recordings may be silenced or interfere under [Android input-sharing rules](https://developer.android.com/media/platform/sharing-audio-input). Platform speech services, recognizer support, and routes vary by device/OEM; installed language does not prove buffered-input support or first-word capture. See [architecture.md](docs/architecture.md) for details.
 
 ## Connect and run
 
-1. Start or use an OpenCode v2.6.7 server exposed at an HTTPS origin. For evaluation, use a dedicated OpenCode test instance or profile and separate test credentials.
+1. Use a dedicated OpenCode v2.6.7 test instance/profile with separate test credentials and an HTTPS origin.
 2. Pair from the OpenCode host:
-
    ```sh
    opencode pair --url https://your-origin
    ```
-
-   It prints a one-time link shaped like `https://your-origin/auth/connect/<code>`. In Voxsmith, enter the HTTPS origin (`https://your-origin`) and the raw `<code>` suffix. Codes expire after 5 minutes and work once. Alternatively, enter the origin, username `opencode` (the default), and the server password. Press **Test & save** to verify and store the connection.
-3. Open Voxsmith, connect, and choose voice language, speech rate, and the **Streaming responses** switch in **Settings** (the switch applies to the next call). Select a session row (title and directory are shown); selecting one opens the call screen. Recording begins only after you explicitly press **Start call**.
-4. Speak while the call listens. The app posts a prompt, shows Waiting/Reconnecting states, reads the settled reply from history, and speaks the cleaned final text; when **Streaming responses** is on, eligible turns may begin speaking from confirmed snapshots before settlement as described above. Each turn completes before the next listen; multiple turns run in the same call. Tap the playback indicator during a call for current/latest turn details. Blank captures retry with bounded pacing, three consecutive empty captures auto-mute with an Unmute hint while call/audio remain active, and Mute/Unmute cancels capture and resumes listening. Actionable provider failures end the call immediately; recognizer and TTS waits are bounded.
-
-### Mute, Stop speaking, and End
-
-- **Mute** closes the microphone and keeps it muted until you tap **Unmute**; it does not stop or cancel current audio.
-- **Stop speaking** stops local TTS playback immediately and suppresses any further speech for that turn. The call and its audio ownership stay active; if the remote turn is still busy, Voxsmith will not listen again until it is idle, pending audio has drained, and the 250 ms settling delay passes.
-- Permission and question/form requests stay pending until you explicitly answer them or resolve them in OpenCode.
-- **End** ends the call, as do genuine backgrounding or exit (not rotation or other configuration changes): capture, playback, turn observation, and call audio stop, and late updates are discarded. Rotation or other configuration changes keep the call and screen route; there is no background service or automatic microphone restart after process death. OpenCode may keep working on the server; Voxsmith never calls `/interrupt` and does not cancel remote work.
+   Enter the HTTPS origin (`https://your-origin`) and the raw `<code>` suffix from the printed link. Codes expire after 5 minutes and work once. Alternatively enter the origin, username `opencode`, and the server password. Press **Test & save**.
+3. In **Settings**, choose language, speech rate, **Streaming responses**, and optionally **Natural interruption** before starting a call. Select a session row (title and directory shown) to open the call screen; recording starts only after you press **Start call**.
+4. In the call, select **Phone**, **Speaker**, or another available route, then speak. The app posts your prompt, shows Waiting/Reconnecting states, reads the settled reply, and speaks it; eligible streaming turns may start early. Blank captures retry with bounded pacing, and three consecutive empty captures auto-mute with an Unmute hint while the call stays active. Tap the playback indicator for current/latest turn details. Recognizer and TTS waits are bounded.
 
 ## Privacy
 
-- Voxsmith has no telemetry, analytics, ads, accounts, or additional backend. It talks only to the OpenCode origin you configure and the platform speech services on the device; OpenCode and its configured model providers handle prompt and reply data under their own policies.
-- Voxsmith includes no silent cloud speech fallback and bundles no speech models. It uses installed Android recognizer and TTS services as described in the platform trust note above.
-- Speech-output cleaning is heuristic and limited to obvious markers; model prose can still read sensitive content aloud. Stored credentials are never passed to speech.
-- Stored settings (origin, account, preferences, selected session ID, and credential) use app-private storage sealed with Keystore AES-GCM. Voxsmith stores no raw audio, keeps the transcript only in memory for the active call, and logs no secrets, pairing codes, credentials, or message contents. Playback indicator and turn timing details stay in memory only until the next non-blank prompt or call end, with no storage or telemetry. OpenCode retains server-side session history.
-- Use separate test credentials for field testing and keep personal OpenCode servers isolated.
+- No telemetry, analytics, ads, accounts, or extra backend. Voxsmith talks only to the OpenCode origin you configure and the platform speech services on the device; OpenCode and its model providers handle prompt and reply data under their own policies.
+- No silent cloud speech fallback, no bundled speech models, and no separate model/VAD for Natural interruption. It uses installed Android recognizer and TTS services.
+- Stored settings (origin, account, preferences including Natural interruption, selected session ID, and credential) are encrypted with Android Keystore AES-GCM in app-private storage. Voxsmith stores no raw audio, keeps the active transcript only in memory (latest 100 lines) for the current call, and logs no secrets, pairing codes, credentials, or message contents. OpenCode retains server-side session history.
+- Natural interruption buffers stay in RAM only (a reference resampled from TTS output to 16 kHz mono, up to 800 ms pre-roll within a 30 s total cap) and are zeroed after use or cancellation. Recognized follow-up text exists only in one in-memory queue. Interruption counts and last timings stay in memory for the call; streaming details reset on the next non-blank prompt or call end.
+- Use separate test credentials and keep personal OpenCode servers isolated.
 
 ## Build and install
 
-Prerequisites: JDK 21 (`JAVA_HOME`), Android SDK Platform 37.0 stable with Build-Tools installed, and `ANDROID_HOME`/`ANDROID_SDK_ROOT` or `local.properties` pointing to the SDK. Use the Gradle wrapper.
+Prerequisites: JDK 21 (`JAVA_HOME`), Android SDK Platform 37.0 stable with Build-Tools, and `ANDROID_HOME`/`ANDROID_SDK_ROOT` or `local.properties` pointing to the SDK. Use the Gradle wrapper:
 
 ```sh
 ./gradlew clean
@@ -67,9 +75,7 @@ Install the debug APK in place on the intended device (use `-s <serial>` if more
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Confirm the target device/serial before installing. `-r` preserves the app identity and encrypted settings; do not uninstall Voxsmith or clear its app data/settings when updating.
-
-APK path: `app/build/outputs/apk/debug/app-debug.apk`.
+Confirm the target device/serial before installing. `-r` preserves the app identity and encrypted settings; do not uninstall Voxsmith or clear its app data/settings when updating. APK path: `app/build/outputs/apk/debug/app-debug.apk`.
 
 ### Tests and checks
 
@@ -77,25 +83,25 @@ APK path: `app/build/outputs/apk/debug/app-debug.apk`.
 VOXSMITH_INTEGRATION=1 ./gradlew testDebugUnitTest --rerun-tasks
 ```
 
-- For instrumentation, use the safe serial-scoped disposable-emulator steps in [docs/testing.md](docs/testing.md). A disposable AOSP image without speech services exercises the missing-engine fail-closed checks; instrumentation also covers UI session selection, CallScreen synthetic control states, and API 37 emulator-only real `AudioManager` acquire/select/release/reacquire without playing audio or recording. Real speech, audio routes, and telephony need a physical device as listed in [docs/testing.md](docs/testing.md).
-- Use a disposable emulator for instrumentation, which can uninstall the app and clear app data. Enter synthetic data only; `adb` logs shell input, so never enter secrets through adb or while capturing logcat.
-- `VOXSMITH_INTEGRATION=1` enables the opt-in isolated loopback OpenCode 2.6.7 test with a deterministic fake provider and fake speech/audio. It requires `opencode` 2.6.7 on `PATH`.
-- Run these on your setup and record the results in [docs/testing.md](docs/testing.md).
+- Automated verification results and current physical field-test status are in [docs/testing.md](docs/testing.md#v030-verification-status); overall physical acceptance remains pending. v0.2.0 figures in [docs/testing.md](docs/testing.md) are historical only.
+- Use the safe serial-scoped disposable-emulator steps in [docs/testing.md](docs/testing.md). Enter synthetic data only; `adb` logs shell input, so never enter secrets through adb or while capturing logcat.
+- `VOXSMITH_INTEGRATION=1` enables the three opt-in isolated loopback OpenCode 2.6.7 tests (two-turn baseline, streaming/tool control, queued barge-in) with a fake provider and fake speech/audio; it needs `opencode` 2.6.7 on `PATH`.
+- Physical-device checks, including the manual A–J interruption checks, are in [docs/testing.md](docs/testing.md); overall physical acceptance remains pending and current results are tracked in its verification status. Record actual results there.
+- Natural interruption needs physical listening checks for echo, false triggers, short/first-word speech, and routes; emulator, synthetic, and host checks cannot prove recognition, audibility, or device behavior.
 
 ## Limitations
 
-- OpenCode support targets the experimental v2.6.7 API; behavior may change with other server versions.
-- HTTPS origin required. Android 17 LAN access requires the runtime permission and explicit user action.
-- Speech requires installed on-device languages (`en-US`, `en-GB`, `el-GR`) and offline TTS voices; quality and availability depend on the device/OEM services.
-- Prompts are text-only. Inbox, wait, and full-state re-fetch are not part of this release.
-- Turn settlement uses bounded message-history lookup; a prompt outside fetched pages fails confirmation. Another user message arriving mid-turn causes an explicit failure.
-- **Streaming responses** applies to the next call and is limited to confirmed snapshots on verified OpenCode v2.6.7 with a single unambiguous step and a live zero-tool selection; other servers and normal tool-capable sessions wait for completion, including turns that ultimately use no tool. The final transcript is authoritative; conflicting earlier speech may be suppressed for remaining audio, but audio already played cannot be retracted.
-- Permissions offer only `once` and `reject`, and requests may also be resolved in OpenCode. Forms support one simple visible string field; all other forms must be completed in OpenCode. Unsupported requests can block a turn until resolved there.
-- **Mute** closes the microphone until Unmute without cancelling audio; **Stop speaking** stops local playback and suppresses further speech for the turn, waiting for remote idle and the 250 ms settle before listening again. **End** leaves server work running and discards late updates; Voxsmith never cancels remote work. No local turn intent is persisted and reconnect never resubmits a prompt.
+- OpenCode support targets the experimental v2.6.7 API; other server versions may differ. HTTPS is required; Android 17 LAN access needs the runtime permission.
+- Speech requires installed on-device languages and offline TTS voices; availability, latency, and Greek quality vary by device/OEM.
+- Prompts are text-only. Inbox, wait, and full-state re-fetch are not included. Turn settlement uses bounded history lookup; a prompt outside fetched pages fails confirmation, and another user message mid-turn fails explicitly.
+- **Streaming responses** is limited to confirmed snapshots on verified v2.6.7 with a single unambiguous tool-free step; other servers and normal tool-capable sessions wait for completion. Conflicting later text may silence remaining audio, but already-played audio cannot be retracted.
+- Permissions offer only `once`/`reject`; forms support one simple visible string field. Unsupported requests block until resolved in OpenCode.
+- **Natural interruption** is off by default, next-call only, and works only on active built-in earpiece/speaker calls with a supporting provider; other routes/providers stay manual. Echo cancellation, buffered-input support, and first-word capture are not guaranteed, and short words are still frequently missed; blank/rejected/echo candidates resume the same player with bounded retries, and failure to confirm enough buffered audio disables interruption for the rest of that call until a new call. The queued follow-up posts once after idle and readiness checks, is never retried, and readiness checks are non-atomic, so other clients can still race/steer. **End**, backgrounding, audio loss, or errors drop pending text; **Stop speaking** cannot revoke an accepted follow-up. No separate VAD/model, cloud fallback, POST retries, or remote interrupt request; latency targets are goals, not measured claims. Protocol and trade-off details are in [protocol.md](docs/protocol.md) and [architecture.md](docs/architecture.md).
+- Reconnect never resubmits prompts; no local turn intent is persisted. **End** leaves remote work running and discards late updates.
 
 ## License and notices
 
-Voxsmith is released under the [MIT License](LICENSE). Bundled dependency notices are included in the app at [third-party notices](app/src/main/assets/licenses/THIRD_PARTY_NOTICES.txt) and [Apache License 2.0](app/src/main/assets/licenses/APACHE-2.0.txt).
+Voxsmith is released under the [MIT License](LICENSE). Bundled dependency notices are included in the app at [third-party notices](app/src/main/assets/licenses/THIRD_PARTY_NOTICES.txt) and [Apache License 2.0](app/src/main/assets/licenses/APACHE-2.0.txt). Natural interruption adds no bundled speech model or native library.
 
 ## Documentation
 

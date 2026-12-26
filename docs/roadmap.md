@@ -1,23 +1,33 @@
 # Voxsmith Roadmap
 
-Voxsmith v0.2.0 builds on a focused, private workflow: one native Android app, one explicit HTTPS OpenCode v2.6.7 origin, installed on-device/offline platform speech, text prompts, durable final replies, explicit simple permission/form replies, and a configurable confirmed-snapshot **Streaming responses** path.
+Voxsmith v0.3.0 builds on the v0.2.0 workflow: one native Android app, one explicit HTTPS OpenCode v2.6.7 origin, installed on-device/offline platform speech, text prompts, durable final replies, explicit permission/form replies, confirmed-snapshot **Streaming responses**, and optional default-off **Natural interruption** on built-in earpiece/speaker routes. Design, protocol, privacy, and evidence boundaries live in [architecture.md](architecture.md), [protocol.md](protocol.md), and [testing.md](testing.md); this page tracks milestones.
 
-## v0.2.0 scope
+## v0.3.0 scope (physical acceptance pending)
 
-- Native Kotlin, single `:app` module, Compose Material 3, Android 13+ (target 37).
-- HTTPS-only connection with password or one-time raw pairing code; Keystore AES-GCM encrypted settings/selection metadata; no automatic discovery. No raw audio stored; the active transcript keeps the latest 100 lines in memory for the current call; server history remains on OpenCode.
-- Session list with directory rows and paging; selecting a session opens the call screen; explicit **Start call** begins recording; voice language, speaking rate, and the **Streaming responses** switch are chosen in Settings (the switch applies to the next call). Multiple automatic turns run in one active call with Mute, Stop playback, audio routes, and End call/background cleanup. Empty captures pace at 500 ms then 1 s; three consecutive empty captures auto-mute with an Unmute hint while the call and audio remain active; a 250 ms settling delay follows playback; actionable speech-provider `VoiceFailure` ends the call immediately.
-- On-device `SpeechRecognizer` for `en-US`, `en-GB`, `el-GR` with installed-language gating and bounded waits; offline Android TTS with heuristic Markdown/technical/URL/obvious-marker cleaning (heuristic only; model prose can still contain sensitive content and be spoken; stored credentials never pass to speech); no bundled models and no separate VAD.
-- Durable turn settlement from OpenCode message history through the durable `idle` message, using the last completed non-error final assistant message excluding `tool-calls`; prompt acknowledgements validate `id`, `sessionID`, and `type == "user"`. SSE delta frames are ignored; terminal/execution/request events act as hints with no per-delta history GETs; reconnect without resubmission; stop playback and call end handled separately.
-- **Streaming responses** defaults on for new settings and for upgrades missing the key, honors an explicit off choice, and applies to the next call; ordinary tool-capable turns still settle from durable history. Early speech is limited to confirmed message snapshots for a single unambiguous step on a verified OpenCode v2.6.7 server, with a read-only `GET /api/experimental/session/{id}/context/usage` using `includeText=false` whose session ID matches and whose tool selection is `live` with zero tools. It never reads raw SSE deltas or changes remote configuration. Normal tool-capable sessions still wait for completion, including turns that ultimately use no tool. The transcript is final: if earlier speech conflicts, remaining audio may be suppressed rather than guessing or replaying, but already-played audio cannot be retracted. Mute closes the microphone until Unmute without cancelling audio; Stop speaking stops local playback, suppresses future speech for the turn, and keeps the microphone closed until the remote turn is idle and the drain/250 ms settle complete. Permission requests persist until explicitly answered or resolved in OpenCode; there is no remote cancel (see [protocol.md](protocol.md), [architecture.md](architecture.md), and [testing.md](testing.md)).
-- Explicit permissions (`once`/`reject`) and simple single-string forms; unsupported forms directed to OpenCode.
+- Add optional **Natural interruption**, default off for fresh, legacy, and reset settings, encrypted with existing preferences, and applied to the next call. Disabled behavior and manual **Stop speaking** remain unchanged.
+- Support enabled interruption only on active, unmuted built-in earpiece/speaker routes (select **Phone** or **Speaker** in the active call); wired/Bluetooth/car/USB and unsupported devices remain half-duplex manual. Preserve call-scoped focus, route, foreground, and rotation lifecycle. Not every provider or route works.
+- Add the local playback-only echo-aware monitor, RAM-only resampled reference/capture with zeroing, 800 ms chronological pre-roll (masked frames kept as silence) within a 30 s cap, capture released before PFD hand-off to installed on-device recognition, correlation echo masking during the first 400 ms after the provisional pause, a narrow brief-word evidence path (short words are still frequently missed; gate details in [architecture.md](architecture.md)), one-positive whole-response stop, original transcript at idle, and one in-memory queued follow-up posted once after prior-turn completion and read-only checks (non-atomic; v2.6.7 `steer` races remain). Blank, local-rejection, and transcript/echo-veto candidates resume the same player with bounded attempts; insufficient buffered-read evidence (`AUDIO_NOT_READ`) downgrades to manual half-duplex for the rest of the current call until a new call. **End**, background/exit, audio loss, or error drops pending text; Stop cannot revoke an accepted follow-up. No separate VAD/model, no POST retry, no `/interrupt`.
+- Preserve all v0.2.0 call, streaming, permission/form, and privacy behavior.
+- Verification: automated results and current physical field-test status are recorded in [testing.md](testing.md#v030-verification-status); overall physical acceptance remains pending. Design targets of 300–500 ms interruption response and <100 ms local cancellation are goals, not claims. Host eSpeak NG experiment details/limits are historical in [testing.md](testing.md).
+
+## v0.3.0 field milestones
+
+- Recorded: v0.3.0 automated checks and current field-test status are in [testing.md](testing.md#v030-verification-status); overall physical acceptance remains pending.
+- Validate manual **A–J** checks on physical Android 13–17 with local `en-US`/`en-GB`/`el-GR`; see [testing.md](testing.md#v030-verification-status) for current progress and evidence. Set Natural interruption in Settings before each call and choose Phone/Speaker in the active call; cover earpiece, speaker, false triggers at normal/elevated call volume, >=5 repeats, short words, first words, rotation, mute, cleanup, and disabled. Include unsupported routes/providers and external-client race behavior.
+- Physical checks use an Android 13–17 phone with built-in earpiece/speaker/mic, including a Samsung SM-S916B (API 37, SM8550) with Google Android System Intelligence `AiAiSpeechRecognitionService` configured; current results are recorded in [testing.md](testing.md#v030-verification-status).
+- Keep v0.2.0 physical field coverage for local speech, audio routes, telephony, screen lock/background, and route loss; AOSP emulators cannot cover those.
 
 ## Next candidates
 
-- **First field milestone:** physical-device validation of English and Greek local speech, wired/earpiece/speaker routes, Bluetooth headset and car mic, incoming calls, screen lock/background, and route loss; if **Streaming responses** is on, also validate eligible early speech, conflicting-audio suppression, and Mute/Stop while remote work is busy. AOSP emulator images lack real speech, telephony, Bluetooth/car audio, and realistic route behavior; cover those on physical devices.
-- UI/accessibility polish and clearer state messaging for connecting, reconnecting, waiting, permission/form prompts, and audio-route changes.
+- UI/accessibility polish and clearer state messaging for connecting, reconnecting, waiting, permission/form prompts, audio-route changes, and interruption fallback/unsupported states.
 - Evaluate an explicit remote interrupt action separate from End call, with clear confirmation and server-process limitations.
 - Evaluate richer permission/form support after protocol compatibility and privacy review.
+
+## v0.2.0 baseline (historical scope)
+
+- Native Kotlin, single `:app`, Compose Material 3, Android 13+ (target 37); HTTPS-only OpenCode v2.6.7 connection with encrypted settings and no raw-audio storage.
+- Explicit **Start call**, multi-turn calls, Mute, manual **Stop speaking**, routes, End/background cleanup, streaming default-on, durable history settlement, explicit permissions/forms, and no `/interrupt`.
+- Historical v0.2.0 verification and measurements remain in [testing.md](testing.md); they are not v0.3.0 acceptance.
 
 ## Deferred or excluded for now
 
@@ -25,7 +35,7 @@ Voxsmith v0.2.0 builds on a focused, private workflow: one native Android app, o
 - Form deletion/cancellation, form-state recovery, multi-field or conditional forms, and automatic replies.
 - Local turn persistence and unbounded/full history pagination.
 - Bundled speech models, separate VAD, cloud speech fallback, telemetry, extra backend services, and Android versions below 13.
-- Streaming beyond the confirmed snapshot/tool-free conditions, reading raw SSE text deltas for speech, changing remote configuration, remote cancellation, or latency guarantees.
-- Any affiliation with Anomaly or OpenCode.
+- Natural interruption outside built-in earpiece/speaker routes, background monitoring, or model/native dependencies (WebRTC VAD/APM, Silero, ML Kit beta) beyond the evaluation table in [architecture.md](architecture.md).
+- Streaming beyond confirmed snapshot/tool-free conditions, raw SSE delta speech, remote configuration changes, `/interrupt`, prompt POST retries or persistent queues, latency guarantees, or any affiliation with Anomaly or OpenCode.
 
 New work should update [protocol.md](protocol.md), [architecture.md](architecture.md), and [testing.md](testing.md), with independent verification before release.
