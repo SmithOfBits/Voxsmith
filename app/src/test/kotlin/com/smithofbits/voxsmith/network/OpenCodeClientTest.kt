@@ -288,6 +288,24 @@ class OpenCodeClientTest {
         append("}")
     }
 
+    private fun sessionState(id: String = "ses_1", busy: Long? = null, idle: Long? = null): MockResponse {
+        val times = buildList {
+            if (busy != null) add("\"busy\":$busy")
+            if (idle != null) add("\"idle\":$idle")
+        }.joinToString(",")
+        return json("""{"data":{"id":"$id","time":{$times}}}""")
+    }
+
+    private fun assertReadOnlyGets(requests: List<RecordedRequest>) {
+        assertTrue(requests.isNotEmpty())
+        assertTrue(requests.all { it.method == "GET" })
+        assertTrue(requests.none {
+            it.url.encodedPath.endsWith("/prompt") ||
+                it.url.encodedPath.contains("interrupt") ||
+                it.url.encodedPath.contains("inbox")
+        })
+    }
+
     @Test
     fun strictOriginAndCredentials() {
         expectIllegalArgument { OpenCodeClient("http://example.com", "opencode", "secret") }
@@ -460,6 +478,218 @@ class OpenCodeClientTest {
         val notFound = expectVoiceFailure { client().check("ses_missing") }
         assertTrue(notFound.message!!.contains("not found"))
         assertFalse(notFound.message!!.contains("missing"))
+    }
+
+    @Test
+    fun awaitInterruptionReadyBlocksOnBusyOrPendingUntilIdleAndReportsRequests() = runBlocking {
+        val busy = AtomicBoolean(true)
+        val permissionBody = AtomicReference(
+            """{"data":[{"id":"perm_1","sessionID":"ses_1","action":"bash","resources":["ls"],"message":"Run?"}]}""",
+        )
+        val formBody = AtomicReference("""{"data":[]}""")
+        val dispatcher = install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" ->
+                    if (busy.get()) sessionState(busy = 300, idle = 200) else sessionState(busy = 200, idle = 300)
+                "/api/session/ses_1/permission" -> json(permissionBody.get())
+                "/api/session/ses_1/form" -> json(formBody.get())
+                else -> json("{}", 404)
+            }
+        }
+        val callbacks = CopyOnWriteArrayList<Request?>()
+        val callbackThreads = CopyOnWriteArrayList<Thread>()
+        val callerThread = Thread.currentThread()
+        val job = launch {
+            client().awaitInterruptionReady("ses_1") { request ->
+                callbacks.add(request)
+                callbackThreads.add(Thread.currentThread())
+            }
+        }
+        waitUntil { callbacks.size == 1 }
+        assertEquals("perm_1", callbacks[0]?.id)
+        assertEquals(RequestKind.PERMISSION, callbacks[0]?.kind)
+
+        permissionBody.set("""{"data":[]}""")
+        formBody.set(
+            """{"data":[{"id":"form_1","sessionID":"ses_1","title":"Question","fields":[{"key":"q","type":"string","title":"Q","description":"Answer?"}]}]}""",
+        )
+        busy.set(false)
+        waitUntil { callbacks.size == 2 }
+        assertEquals("form_1", callbacks[1]?.id)
+        assertEquals(RequestKind.QUESTION, callbacks[1]?.kind)
+        assertEquals("q", callbacks[1]?.fieldKey)
+        assertFalse("Idle-with-pending must keep waiting.", job.isCompleted)
+
+        formBody.set("""{"data":[]}""")
+        waitUntil { callbacks.size == 3 }
+        assertNull(callbacks[2])
+        withTimeout(5_000) { job.join() }
+        assertEquals(listOf("perm_1", "form_1", null), callbacks.map { it?.id })
+        assertEquals(
+            listOf("/api/session/ses_1/permission", "/api/session/ses_1/form", "/api/session/ses_1"),
+            dispatcher.requests.take(3).map { it.url.encodedPath },
+        )
+        assertTrue(callbackThreads.isNotEmpty() && callbackThreads.all { it === callerThread })
+        assertReadOnlyGets(dispatcher.requests)
+    }
+
+    @Test
+    fun awaitInterruptionReadyUsesBoundedGetRetriesAndFailsClosed() = runBlocking {
+        val sessionCalls = AtomicInteger()
+        val retryDispatcher = install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> {
+                    if (sessionCalls.incrementAndGet() <= 2) {
+                        json("""{"error":"down"}""", 503)
+                    } else {
+                        sessionState(busy = 200, idle = 300)
+                    }
+                }
+                "/api/session/ses_1/permission", "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        var waitingCallbacks = 0
+        withTimeout(5_000) {
+            client().awaitInterruptionReady("ses_1") { waitingCallbacks++ }
+        }
+        assertEquals(3, sessionCalls.get())
+        assertEquals(0, waitingCallbacks)
+        assertReadOnlyGets(retryDispatcher.requests)
+
+        val authCalls = AtomicInteger()
+        install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> {
+                    authCalls.incrementAndGet()
+                    json("""{"error":"unauthorized"}""", 401)
+                }
+                "/api/session/ses_1/permission", "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        val authFailure = expectVoiceFailure { client().awaitInterruptionReady("ses_1") {} }
+        assertEquals("Authentication failed.", authFailure.message)
+        assertEquals(1, authCalls.get())
+
+        val redirectCalls = AtomicInteger()
+        install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> {
+                    redirectCalls.incrementAndGet()
+                    redirect()
+                }
+                "/api/session/ses_1/permission", "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        val redirectFailure = expectVoiceFailure { client().awaitInterruptionReady("ses_1") {} }
+        assertEquals("The server attempted a redirect.", redirectFailure.message)
+        assertEquals(1, redirectCalls.get())
+
+        val protocolCalls = AtomicInteger()
+        install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> {
+                    protocolCalls.incrementAndGet()
+                    sessionState(id = "ses_other", busy = 300, idle = 200)
+                }
+                "/api/session/ses_1/permission", "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        val protocolFailure = expectVoiceFailure { client().awaitInterruptionReady("ses_1") {} }
+        assertEquals("The server returned an unexpected response.", protocolFailure.message)
+        assertEquals(1, protocolCalls.get())
+
+        val permissionCalls = AtomicInteger()
+        install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> sessionState(busy = 300, idle = 200)
+                "/api/session/ses_1/permission" -> {
+                    permissionCalls.incrementAndGet()
+                    json("""{"data":"not-an-array"}""")
+                }
+                "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        var pendingCallbacks = 0
+        val pendingFailure = expectVoiceFailure {
+            client().awaitInterruptionReady("ses_1") { pendingCallbacks++ }
+        }
+        assertEquals("The server returned an unexpected response.", pendingFailure.message)
+        assertEquals(1, permissionCalls.get())
+        assertEquals(0, pendingCallbacks)
+
+        val alwaysDown = AtomicInteger()
+        val downDispatcher = install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> {
+                    alwaysDown.incrementAndGet()
+                    json("""{"error":"down"}""", 503)
+                }
+                "/api/session/ses_1/permission", "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        val downFailure = expectVoiceFailure {
+            withTimeout(8_000) { client().awaitInterruptionReady("ses_1") {} }
+        }
+        assertTrue(downFailure.message!!.contains("temporarily unavailable"))
+        assertEquals(5, alwaysDown.get())
+        assertReadOnlyGets(downDispatcher.requests)
+    }
+
+    @Test
+    fun awaitInterruptionReadyFailsClosedWhenEitherPendingListReturns404() = runBlocking {
+        for (missingList in listOf("/api/session/ses_1/permission", "/api/session/ses_1/form")) {
+            val dispatcher = install { request ->
+                when (request.url.encodedPath) {
+                    "/api/session/ses_1" -> sessionState(busy = 200, idle = 300)
+                    "/api/session/ses_1/permission", "/api/session/ses_1/form" -> {
+                        if (request.url.encodedPath == missingList) {
+                            json("""{"_tag":"NotFoundError","message":"missing"}""", 404)
+                        } else {
+                            json("""{"data":[]}""")
+                        }
+                    }
+                    else -> json("{}", 404)
+                }
+            }
+            var callbacks = 0
+            val failure = expectVoiceFailure {
+                client().awaitInterruptionReady("ses_1") { callbacks++ }
+            }
+            assertEquals("Session not found.", failure.message)
+            assertEquals(0, callbacks)
+            assertReadOnlyGets(dispatcher.requests)
+        }
+    }
+
+    @Test
+    fun awaitInterruptionReadyIsCancellableAndIssuesOnlyReadOnlyGets() = runBlocking {
+        val dispatcher = install { request ->
+            when (request.url.encodedPath) {
+                "/api/session/ses_1" -> sessionState(busy = 300, idle = 200)
+                "/api/session/ses_1/permission" -> json(
+                    """{"data":[{"id":"perm_1","sessionID":"ses_1","action":"bash","resources":["ls"]}]}""",
+                )
+                "/api/session/ses_1/form" -> json("""{"data":[]}""")
+                else -> json("{}", 404)
+            }
+        }
+        val callbacks = CopyOnWriteArrayList<Request?>()
+        val job = launch {
+            client().awaitInterruptionReady("ses_1") { callbacks.add(it) }
+        }
+        waitUntil { callbacks.size == 1 }
+        assertEquals("perm_1", callbacks.single()?.id)
+        job.cancelAndJoin()
+        val requestCount = dispatcher.requests.size
+        delay(700)
+        assertEquals(requestCount, dispatcher.requests.size)
+        assertReadOnlyGets(dispatcher.requests)
     }
 
     @Test

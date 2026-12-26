@@ -41,6 +41,7 @@ private const val TEST_TIMEOUT_MS = 90_000L
 private const val STARTUP_TIMEOUT_MS = 30_000L
 private const val STEP_TIMEOUT_MS = 20_000L
 private const val LONG_UTTERANCE = "synthetic long reply utterance"
+private const val BARGE_IN_UTTERANCE = "synthetic barge-in follow-up"
 private const val LONG_FRAME_COUNT = 11
 private const val LONG_FRAME_INTERVAL_MS = 180L
 private const val SIMULATED_SYNTH_MS = 25L
@@ -66,6 +67,12 @@ class ConversationOpenCodeIntegrationTest {
                             ?: throw AssertionError("Synthetic session missing from session list.")
                         assertEquals(SYNTHETIC_TITLE, selected.title)
                         assertEquals(server.cwd.toRealPath().toString(), selected.directory)
+
+                        var waitingNotified = false
+                        withTimeout(5_000) {
+                            client.awaitInterruptionReady(sessionId) { waitingNotified = true }
+                        }
+                        assertFalse("Idle session must not report waiting.", waitingNotified)
 
                         val input = FakeInput(listOf(UTTERANCE_ONE, UTTERANCE_TWO))
                         val output = FakeOutput()
@@ -133,6 +140,94 @@ class ConversationOpenCodeIntegrationTest {
                         runTimedCase(this, client, server, model, reply, streaming = false, denyTools = false, toolStep = true)
                         runTimedCase(this, client, server, model, reply, streaming = true, denyTools = false, toolStep = true)
                         runTimedCase(this, client, server, model, reply, streaming = true, denyTools = false, toolStep = false)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun streamingBargeInQueuesInterruptionUntilIdleAgainstIsolatedOpenCode(): Unit {
+        assumeTrue("Set VOXSMITH_INTEGRATION=1.", System.getenv("VOXSMITH_INTEGRATION") == "1")
+        val opencode = resolveOnPath("opencode") ?: throw AssertionError("OpenCode 2.6.7 must be on PATH.")
+        val reply = syntheticLongReply()
+        runBlocking {
+            withTimeout(TEST_TIMEOUT_MS) {
+                LoopbackModelServer(longReply = reply).use { model ->
+                    IsolatedOpenCode(opencode, model.v1BaseUrl).use { server ->
+                        server.start()
+                        val client = OpenCodeClient.loopback(server.origin, USERNAME, server.password)
+                        assertEquals("2.6.7", client.test())
+                        val sessionId = "ses_voxsmith_barge_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                        server.createSyntheticSession(sessionId, SYNTHETIC_TITLE, denyTools = true)
+                        model.resetCase()
+                        val input = FakeInput(listOf(LONG_UTTERANCE))
+                        val output = SimulatedSpeechOutput(SIMULATED_SYNTH_MS, SIMULATED_PLAY_MS, BARGE_IN_UTTERANCE)
+                        val audio = FakeAudio()
+                        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+                        val conversation = Conversation(scope, client, input, output, audio) { prepareSpeechText(it) }
+                        try {
+                            conversation.start(
+                                sessionId, LANGUAGE, RATE, hasMic = true,
+                                streaming = true, naturalInterruption = true,
+                            )
+                            conversation.state.await(STEP_TIMEOUT_MS, "synthetic barge-in accepted") { s ->
+                                s.active && s.interruption.count == 1
+                            }
+                            assertTrue("Interruption must trigger on FIRST_PLAY.", output.firstPlayNanos.get() > 0L)
+                            assertTrue("First playback must cancel immediately.", output.played.isEmpty())
+                            val midMessages = server.messages(sessionId)
+                            assertEquals(1, midMessages.count { it.type == "user" })
+                            assertTrue("No queued prompt may submit before the prior idle.", midMessages.none { it.type == "idle" })
+
+                            conversation.state.await(STEP_TIMEOUT_MS, "queued barge-in second response and resume") { s ->
+                                s.active && s.error == null && s.phase == Phase.Listening &&
+                                    s.interruption.count == 1 &&
+                                    input.listens == 2 && output.completedTurns == 1 &&
+                                    s.transcript.size == 4
+                            }
+                            val messages = server.messages(sessionId)
+                            assertEquals(
+                                listOf("user", "assistant", "idle", "user", "assistant", "idle"),
+                                messages.map { it.type },
+                            )
+                            val users = messages.filter { it.type == "user" }
+                            assertEquals(listOf(LONG_UTTERANCE, BARGE_IN_UTTERANCE), users.map { it.text })
+                            assertTrue(users.all { it.id.startsWith("msg_") })
+                            assertEquals(2, users.map { it.id }.toSet().size)
+                            assertEquals(listOf(reply, reply), messages.filter { it.type == "assistant" }.map { it.text })
+                            assertEquals(
+                                listOf("succeeded", "succeeded"),
+                                messages.filter { it.type == "idle" }.map { it.outcome },
+                            )
+                            assertEquals(2, model.requests.size)
+                            val firstProviderComplete = model.requests.first().completeNanos.get()
+                            assertTrue(
+                                "FIRST_PLAY must precede provider completion/FINAL.",
+                                firstProviderComplete > 0L && output.firstPlayNanos.get() < firstProviderComplete,
+                            )
+                            assertEquals(listOf(true, false), output.interruptionResults.toList())
+                            assertEquals(
+                                listOf(InterruptionStage.MONITORING, InterruptionStage.VERIFYING),
+                                output.interruptionStages.toList(),
+                            )
+                            val prepared = prepareSpeechText(reply)
+                            assertEquals(prepared, output.played.joinToString(""))
+                            assertEquals(
+                                listOf(
+                                    Line(true, LONG_UTTERANCE), Line(false, reply),
+                                    Line(true, BARGE_IN_UTTERANCE), Line(false, reply),
+                                ),
+                                conversation.state.value.transcript,
+                            )
+                            assertTrue(audio.acquired && !audio.released)
+                            conversation.end()
+                            conversation.state.await(5_000L, "conversation cleanup") { !it.active && it.phase == Phase.Ready }
+                            assertTrue(output.closed && audio.released)
+                        } finally {
+                            conversation.end()
+                            scope.cancel()
+                        }
                     }
                 }
             }
@@ -358,6 +453,7 @@ private fun printTiming(timing: TurnTiming, provider: ProviderRecord, maxDepth: 
 private class SimulatedSpeechOutput(
     private val synthDelayMs: Long,
     private val playDelayMs: Long,
+    private val interruptionText: String? = null,
 ) : VoiceOutput {
     val played = mutableListOf<String>()
     var closed = false
@@ -370,6 +466,11 @@ private class SimulatedSpeechOutput(
     var playGapNanos = 0L
         private set
     val playGapMs: Long get() = playGapNanos / 1_000_000L
+    private var interruptionListener: InterruptionListener? = null
+    private var interruptionSent = false
+    val interruptionStages = CopyOnWriteArrayList<InterruptionStage>()
+    val interruptionResults = CopyOnWriteArrayList<Boolean>()
+    val firstPlayNanos = AtomicLong(0L)
     private val queue = SpeechQueue(::createChunk)
 
     private fun createChunk(text: String): SpeechChunk {
@@ -388,6 +489,19 @@ private class SimulatedSpeechOutput(
             override suspend fun play() {
                 val started = System.nanoTime()
                 if (index == 0) timing?.mark(TurnTiming.Point.FIRST_PLAY)
+                if (interruptionText != null && !interruptionSent && index == 0) {
+                    interruptionListener?.let { listener ->
+                        interruptionSent = true
+                        firstPlayNanos.compareAndSet(0L, started)
+                        interruptionStages.add(InterruptionStage.MONITORING)
+                        interruptionStages.add(InterruptionStage.VERIFYING)
+                        listener.onStatus(InterruptionStatus(InterruptionStage.MONITORING))
+                        listener.onStatus(InterruptionStatus(InterruptionStage.VERIFYING))
+                        val accepted = listener.onRecognized(interruptionText, 12L, 8L, 15L)
+                        interruptionResults.add(accepted)
+                        interruptionResults.add(listener.onRecognized(interruptionText, 12L, 8L, 15L))
+                    }
+                }
                 previousPlayCompleteNanos?.let { previous ->
                     val gap = started - previous
                     if (gap > 0L) playGapNanos += gap
@@ -434,6 +548,10 @@ private class SimulatedSpeechOutput(
 
     override fun stop() {
         queue.stop()
+    }
+
+    override fun setInterruption(listener: InterruptionListener?) {
+        interruptionListener = listener
     }
 
     override fun close() {

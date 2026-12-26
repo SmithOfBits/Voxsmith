@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
@@ -39,9 +40,12 @@ private const val STREAM_PROBE_TIMEOUT_MS = 2_000L
 private const val PREVIEW_SAMPLE_INTERVAL_MS = 350L
 private const val PREVIEW_REQUEST_TIMEOUT_MS = 1_500L
 private const val PREVIEW_PAGE_LIMIT = "5"
+private const val READINESS_POLL_INTERVAL_MS = 500L
 private val REST_RETRY_DELAYS_MS = longArrayOf(150, 300, 600, 1200)
 
 private class RestRetryFailure(val reason: String) : Exception(reason)
+
+private data class ReadinessState(val busy: Boolean, val pending: List<CoreRequest>)
 
 private data class PreviewHistory(val assistantId: String?, val compatible: Boolean)
 
@@ -151,6 +155,46 @@ class OpenCodeClient private constructor(
         val response = jsonRequest("GET", listOf("api", "session", sessionId))
         requireSuccess(response, Operation.SESSION)
         if (parseSessionBusy(response.body, sessionId)) throw VoiceFailure("Session is busy.")
+    }
+
+    override suspend fun awaitInterruptionReady(sessionId: String, onWaiting: (CoreRequest?) -> Unit) {
+        requireSessionId(sessionId)
+        var lastNotified: CoreRequest? = null
+        var notified = false
+        var restRetries = 0
+        while (true) {
+            val state = try {
+                withContext(Dispatchers.IO) {
+                    val pending = fetchPendingRequests(sessionId, allowNotFound = false)
+                    val response = safeTurnGet(
+                        listOf("api", "session", sessionId),
+                        operation = Operation.SESSION,
+                    ) ?: throw protocolFailure()
+                    ReadinessState(
+                        busy = parseSessionBusy(response.body, sessionId),
+                        pending = pending,
+                    )
+                }
+            } catch (failure: RestRetryFailure) {
+                restRetries += 1
+                if (restRetries > REST_RETRY_DELAYS_MS.size) throw VoiceFailure(failure.reason)
+                delay(REST_RETRY_DELAYS_MS[restRetries - 1])
+                continue
+            }
+            restRetries = 0
+            currentCoroutineContext().ensureActive()
+            val request = state.pending.firstOrNull()
+            if (!state.busy && request == null) {
+                if (notified && lastNotified != null) onWaiting(null)
+                return
+            }
+            if (!notified || request != lastNotified) {
+                onWaiting(request)
+                lastNotified = request
+                notified = true
+            }
+            delay(READINESS_POLL_INTERVAL_MS)
+        }
     }
 
     override fun turn(sessionId: String, promptId: String, text: String): Flow<TurnUpdate> =
@@ -484,17 +528,17 @@ class OpenCodeClient private constructor(
         throw statusFailure(response.code, operation)
     }
 
-    private suspend fun fetchPendingRequests(sessionId: String): List<CoreRequest> {
+    private suspend fun fetchPendingRequests(sessionId: String, allowNotFound: Boolean = true): List<CoreRequest> {
         val permissionResponse = safeTurnGet(
             listOf("api", "session", sessionId, "permission"),
             operation = Operation.REQUEST,
-            allowNotFound = true,
+            allowNotFound = allowNotFound,
         )
         val permissions = permissionResponse?.let { parsePermissions(it.body, sessionId) } ?: emptyList()
         val formResponse = safeTurnGet(
             listOf("api", "session", sessionId, "form"),
             operation = Operation.REQUEST,
-            allowNotFound = true,
+            allowNotFound = allowNotFound,
         )
         val forms = formResponse?.let { parseForms(it.body, sessionId) } ?: emptyList()
         return permissions + forms

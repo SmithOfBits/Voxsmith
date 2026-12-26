@@ -47,14 +47,18 @@ class Conversation(
     private var current: Session? = null
     private var sequence = 0L
 
-    fun start(sessionId: String, language: String, rate: Float, hasMic: Boolean, streaming: Boolean = false) {
+    fun start(sessionId: String, language: String, rate: Float, hasMic: Boolean, streaming: Boolean = false, naturalInterruption: Boolean = false) {
         if (current != null) return
         if (!hasMic) { _state.value = CallState(phase = Phase.Error, error = MICROPHONE_REQUIRED); return }
         lastTiming = null
         lastTimingOwner = null
-        val session = Session(sessionId, language, rate, streaming, scope.coroutineContext)
+        val session = Session(sessionId, language, rate, streaming, naturalInterruption, scope.coroutineContext)
         current = session
-        _state.value = CallState(phase = Phase.Connecting, active = true)
+        _state.value = CallState(
+            phase = Phase.Connecting,
+            active = true,
+            interruption = InterruptionDiagnostics(enabled = naturalInterruption),
+        )
         session.sessionScope.launch { runSession(session) }
     }
 
@@ -77,10 +81,18 @@ class Conversation(
         if (snapshot.muted) {
             val phase = if (snapshot.phase == Phase.Muted) Phase.Waiting else snapshot.phase
             _state.value = snapshot.copy(muted = false, phase = phase, error = null)
+            if (session.naturalInterruption) {
+                session.muteVersion += 1
+                restoreInterruptionAfterUnmute(session)
+            }
             session.unmuteSignal?.complete(Unit)
         } else {
             val phase = if (snapshot.phase == Phase.Speaking) Phase.Speaking else Phase.Muted
             _state.value = snapshot.copy(muted = true, phase = phase)
+            if (session.naturalInterruption) {
+                session.muteVersion += 1
+                suspendInterruptionForMute(session)
+            }
             if (session.captureSignal != null) { cancelCapture(session); safely { input.stop() } }
         }
     }
@@ -101,8 +113,10 @@ class Conversation(
         val snapshot = _state.value
         if (!snapshot.active || snapshot.request != request || snapshot.replying || session.replyId != 0L) return
         val accepted = validateAnswer(request, answer) ?: return
+        val readinessPrompt = if (session.turn == null) session.queuedPrompt else null
         val replyId = nextId()
         session.replyId = replyId
+        if (readinessPrompt != null) readinessPrompt.replyGeneration += 1
         updateState { it.copy(replying = true, error = null) }
         session.replyJob = session.sessionScope.launch {
             val isCurrent = { current === session && session.replyId == replyId }
@@ -118,16 +132,58 @@ class Conversation(
                 session.replyId = 0
                 session.replyJob = null
                 val turn = session.turn?.takeIf { !it.closed }
+                val waitingPrompt = readinessPrompt?.takeIf {
+                    turn == null && session.queuedPrompt === it
+                }
                 if (failure == null) {
-                    if (turn != null && turn.remoteMode == RemoteMode.ATTENTION) turn.remoteMode = RemoteMode.WAITING
-                    if (turn != null) updateTurn(turn) { waiting(it) }
-                    else updateState { waiting(it).copy(canStopSpeaking = false) }
+                    when {
+                        turn != null -> {
+                            if (turn.remoteMode == RemoteMode.ATTENTION) turn.remoteMode = RemoteMode.WAITING
+                            updateTurn(turn) { waiting(it) }
+                        }
+                        waitingPrompt != null -> finishQueuedReply(waitingPrompt, request)
+                        else -> updateState { waiting(it).copy(canStopSpeaking = false) }
+                    }
                 } else {
                     val message = safeMessage(failure, REPLY_ERROR)
-                    if (turn != null) updateTurn(turn) { it.copy(replying = false, error = message) }
-                    else updateState { it.copy(replying = false, error = message) }
+                    when {
+                        turn != null -> updateTurn(turn) { it.copy(replying = false, error = message) }
+                        waitingPrompt != null -> failQueuedReply(waitingPrompt, message)
+                        else -> updateState { it.copy(replying = false, error = message) }
+                    }
                 }
             }
+        }
+    }
+
+    private fun finishQueuedReply(prompt: QueuedPrompt, request: Request) {
+        val preserveLatest = prompt.waitingReported && prompt.waitingRequest != request
+        val latest = if (preserveLatest) prompt.waitingRequest else null
+        if (!preserveLatest) {
+            prompt.waitingReported = true
+            prompt.waitingRequest = null
+        }
+        updateState { state ->
+            state.copy(
+                phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                request = latest,
+                replying = false,
+                error = null,
+                canStopSpeaking = false,
+            )
+        }
+    }
+
+    private fun failQueuedReply(prompt: QueuedPrompt, message: String) {
+        val latest = if (prompt.waitingReported) prompt.waitingRequest else _state.value.request
+        updateState { state ->
+            state.copy(
+                phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                request = latest,
+                replying = false,
+                error = message,
+                canStopSpeaking = false,
+            )
         }
     }
 
@@ -166,6 +222,12 @@ class Conversation(
             if (_state.value.muted) {
                 awaitUnmute(session)
                 attempts = 0
+                continue
+            }
+            val queued = session.queuedPrompt
+            if (queued != null) {
+                attempts = 0
+                runQueuedInterruption(session, queued)
                 continue
             }
             when (val outcome = capture(session)) {
@@ -283,20 +345,25 @@ class Conversation(
             )
         }
         startDiagnosticsCollection(turn)
+        if (session.naturalInterruption) attachInterruption(session, turn)
         startSpeechStream(turn)
         turn.remoteJob = session.sessionScope.launch { collectRemote(session, turn, text) }
+        var completed = false
         try {
             val failure = turn.result.await()
             ensureCurrent(session)
             if (failure != null) throw failure
+            completed = true
         } finally {
-            closeTurn(turn)
+            closeTurn(turn, detachListener = completed)
             if (session.turn === turn) session.turn = null
         }
         ensureCurrent(session)
         updateState { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, canStopSpeaking = false) }
-        session.awaitingResume = timing
-        delay(ACOUSTIC_SETTLE_MS)
+        if (session.queuedPrompt == null) {
+            session.awaitingResume = timing
+            delay(ACOUSTIC_SETTLE_MS)
+        }
     }
 
     private suspend fun collectRemote(session: Session, turn: Turn, text: String) {
@@ -475,7 +542,7 @@ class Conversation(
     }
 
     private fun startSpeechStream(turn: Turn) {
-        if (turn.speakJob != null || turn.closed) return
+        if (turn.speakJob != null || turn.closed || turn.speechAborted) return
         val session = turn.session
         val job = session.sessionScope.launch(start = CoroutineStart.LAZY) {
             var failure: Throwable? = null
@@ -565,6 +632,7 @@ class Conversation(
         cancelSpeechJob(turn)
         turn.targetPrepared = ""
         safely { output.stop() }
+        detachInterruption(turn.session, InterruptionStage.IDLE)
     }
 
     private fun cancelSpeechJob(turn: Turn) {
@@ -592,7 +660,7 @@ class Conversation(
         }
     }
 
-    private fun closeTurn(turn: Turn) {
+    private fun closeTurn(turn: Turn, detachListener: Boolean = true) {
         if (turn.closed) return
         turn.closed = true
         blockPreviews(turn)
@@ -603,6 +671,7 @@ class Conversation(
         turn.diagnosticsJob?.cancel()
         turn.diagnosticsJob = null
         cancelSpeechJob(turn)
+        if (detachListener) detachInterruption(turn.session, InterruptionStage.IDLE)
         turn.timing.finishDiagnostics()
         publishFinishedDiagnostics(turn)
     }
@@ -677,7 +746,8 @@ class Conversation(
         session.cleaned = true
         session.captureId = 0
         session.replyId = 0
-        session.turn?.let { closeTurn(it) }
+        session.queuedPrompt = null
+        session.turn?.let { closeTurn(it, detachListener = false) }
         session.turn = null
         if (lastTimingOwner === session) {
             lastTiming = null
@@ -686,6 +756,7 @@ class Conversation(
         session.job.cancel()
         safely { input.stop() }
         safely { output.stop() }
+        detachInterruption(session, InterruptionStage.IDLE)
         safely { output.close() }
         if (session.acquired) { session.acquired = false; safely { audio.release() } }
     }
@@ -725,15 +796,256 @@ class Conversation(
         try { block() } catch (_: Exception) {}
     }
 
+    private fun updateInterruption(session: Session, transform: (InterruptionDiagnostics) -> InterruptionDiagnostics) {
+        if (!session.naturalInterruption || current !== session || session.cleaned) return
+        _state.update { state -> if (state.active) state.copy(interruption = transform(state.interruption)) else state }
+    }
+
+    private suspend fun runQueuedInterruption(session: Session, prompt: QueuedPrompt) {
+        ensureCurrent(session)
+        if (!session.naturalInterruption || session.queuedPrompt !== prompt) return
+        val muteVersion = session.muteVersion
+        val replyVersion = prompt.replyGeneration
+        prompt.awaiting = true
+        try {
+            remote.awaitInterruptionReady(session.sessionId) { request ->
+                onReadinessWaiting(session, prompt, request)
+            }
+        } finally {
+            prompt.awaiting = false
+        }
+        ensureCurrent(session)
+        if (session.queuedPrompt !== prompt) return
+        if (_state.value.muted || session.muteVersion != muteVersion) return
+        val pendingReply = session.replyJob
+        if (pendingReply != null && pendingReply.isActive) {
+            pendingReply.join()
+            ensureCurrent(session)
+            return
+        }
+        if (pendingReply != null && session.replyJob === pendingReply) session.replyJob = null
+        if (session.replyId != 0L) {
+            session.replyId = 0
+            if (_state.value.replying) updateState { it.copy(replying = false) }
+        }
+        ensureCurrent(session)
+        if (session.queuedPrompt !== prompt) return
+        if (prompt.replyGeneration != replyVersion) return
+        clearWaitingRequest(session, prompt)
+        if (_state.value.muted) return
+        session.queuedPrompt = null
+        session.captureTiming = null
+        markInterruptionStage(session, InterruptionStage.IDLE)
+        runTurn(session, prompt.text)
+    }
+
+    private fun onReadinessWaiting(session: Session, prompt: QueuedPrompt, request: Request?) {
+        if (!session.naturalInterruption || current !== session || session.cleaned) return
+        if (session.queuedPrompt !== prompt || !prompt.awaiting) return
+        prompt.waitingReported = true
+        prompt.waitingRequest = request
+        _state.update { state ->
+            if (!state.active) state
+            else state.copy(
+                phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                request = request,
+                error = if (request == null) state.error else null,
+                canStopSpeaking = false,
+            )
+        }
+    }
+
+    private fun clearWaitingRequest(session: Session, prompt: QueuedPrompt) {
+        if (current !== session || session.cleaned || _state.value.replying) return
+        if (!prompt.waitingReported) return
+        val latest = prompt.waitingRequest
+        prompt.waitingReported = false
+        prompt.waitingRequest = null
+        _state.update { state ->
+            if (!state.active || state.replying || state.request == null) state
+            else if (latest != null && state.request != latest) state
+            else state.copy(request = null)
+        }
+    }
+
+    private fun attachInterruption(session: Session, turn: Turn) {
+        if (!session.naturalInterruption || session.interruptionUnavailable ||
+            current !== session || session.cleaned || session.interruptionListener != null
+        ) return
+        val state = _state.value
+        if (!state.active || state.muted || turn.closed || turn.speechAborted || turn.speechFinished) return
+        val listener = TurnInterruptionListener(turn)
+        session.interruptionListener = listener
+        _state.value = state.copy(
+            interruption = state.interruption.copy(
+                enabled = true,
+                status = InterruptionStatus(InterruptionStage.IDLE, fallback = state.interruption.status.fallback),
+            ),
+        )
+        safely { output.setInterruption(listener) }
+    }
+
+    private fun detachInterruption(session: Session, stage: InterruptionStage? = InterruptionStage.IDLE) {
+        session.interruptionListener ?: return
+        session.interruptionListener = null
+        if (stage != null) markInterruptionStage(session, stage)
+        safely { output.setInterruption(null) }
+    }
+
+    private fun suspendInterruptionForMute(session: Session) {
+        val queued = session.queuedPrompt != null && !session.interruptionUnavailable
+        val stage = if (queued) InterruptionStage.QUEUED else InterruptionStage.MUTED
+        if (session.interruptionListener != null) detachInterruption(session, stage)
+        else markInterruptionStage(session, stage)
+    }
+
+    private fun restoreInterruptionAfterUnmute(session: Session) {
+        if (session.interruptionUnavailable) return markInterruptionStage(session, InterruptionStage.UNAVAILABLE)
+        if (session.queuedPrompt != null) return markInterruptionStage(session, InterruptionStage.QUEUED)
+        val turn = session.turn
+        if (turn != null && !turn.speechFinished && canStopSpeaking(turn) && !_state.value.muted) {
+            attachInterruption(session, turn)
+        } else {
+            markInterruptionStage(session, InterruptionStage.IDLE)
+        }
+    }
+
+    private fun activeInterruptionTurn(listener: TurnInterruptionListener): Turn? {
+        val turn = listener.turn
+        val session = turn.session
+        if (!session.naturalInterruption || session.interruptionUnavailable ||
+            session.interruptionListener !== listener
+        ) return null
+        if (current !== session || session.cleaned || !isCurrentTurn(session, turn)) return null
+        val snapshot = _state.value
+        if (!snapshot.active || snapshot.muted || turn.speechAborted) return null
+        return turn
+    }
+
+    private fun onInterruptionStatus(listener: TurnInterruptionListener, reported: InterruptionStatus) {
+        val turn = activeInterruptionTurn(listener) ?: return
+        val session = turn.session
+        updateInterruption(session) { diagnostics ->
+            diagnostics.copy(enabled = true, status = mergeReportedStatus(diagnostics.status, reported))
+        }
+        if (reported.stage == InterruptionStage.UNAVAILABLE &&
+            reported.fallback == InterruptionFallback.AUDIO_NOT_READ
+        ) {
+            session.interruptionUnavailable = true
+            detachInterruption(session, stage = null)
+        }
+    }
+
+    private fun onInterruptionRecognized(
+        listener: TurnInterruptionListener,
+        text: String,
+        detectionMs: Long,
+        pauseMs: Long,
+        recognitionMs: Long,
+    ): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val turn = activeInterruptionTurn(listener) ?: return false
+        val session = turn.session
+        val status = _state.value.interruption.status
+        if (status.stage != InterruptionStage.VERIFYING || status.fallback != null) return false
+        if (turn.speechFinished || session.queuedPrompt != null) return false
+        turn.timing.fallback(PlaybackReason.STOPPED)
+        val started = System.nanoTime()
+        stopLocalSpeech(turn)
+        val elapsed = System.nanoTime() - started
+        val cancellationMs = if (elapsed > 0L) elapsed / 1_000_000L else 0L
+        if (current !== session || session.cleaned || !_state.value.active) {
+            maybeCompleteTurn(turn)
+            return true
+        }
+        session.queuedPrompt = QueuedPrompt(trimmed)
+        val previous = _state.value.interruption
+        updateState { state ->
+            state.copy(
+                phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                error = null,
+                canStopSpeaking = false,
+                interruption = previous.copy(
+                    enabled = true,
+                    status = previous.status.stoppedAt(InterruptionStage.QUEUED),
+                    count = previous.count + 1,
+                    detectionMs = detectionMs,
+                    pauseMs = pauseMs,
+                    recognitionMs = recognitionMs,
+                    cancellationMs = cancellationMs,
+                ),
+            )
+        }
+        maybeCompleteTurn(turn)
+        return true
+    }
+
+    private fun markInterruptionStage(session: Session, stage: InterruptionStage) {
+        val effective = if (session.interruptionUnavailable && stage == InterruptionStage.IDLE) {
+            InterruptionStage.UNAVAILABLE
+        } else {
+            stage
+        }
+        updateInterruption(session) { diagnostics ->
+            diagnostics.copy(enabled = true, status = diagnostics.status.stoppedAt(effective))
+        }
+    }
+
+    private fun mergeReportedStatus(previous: InterruptionStatus, reported: InterruptionStatus): InterruptionStatus {
+        val stage = reported.stage
+        val evidence = if (stage == InterruptionStage.STARTING ||
+            (previous.stage.isInactive() && !stage.isInactive())
+        ) null else previous
+        val active = reported.aecActive ?: evidence?.aecActive
+        return InterruptionStatus(
+            stage = stage,
+            route = reported.route ?: evidence?.route,
+            aecAvailable = reported.aecAvailable ?: evidence?.aecAvailable,
+            aecActive = if (active != null && stage.isInactive()) false else active,
+            fallback = reported.fallback ?: if (stage == InterruptionStage.IDLE) previous.fallback else null,
+            cpuMs = reported.cpuMs ?: evidence?.cpuMs,
+            monitoredMs = reported.monitoredMs ?: evidence?.monitoredMs,
+        )
+    }
+
+    private fun InterruptionStatus.stoppedAt(stage: InterruptionStage): InterruptionStatus =
+        copy(stage = stage, aecActive = if (aecActive == null) null else false)
+
+    private fun InterruptionStage.isInactive(): Boolean =
+        this == InterruptionStage.IDLE || this == InterruptionStage.QUEUED ||
+            this == InterruptionStage.MUTED || this == InterruptionStage.UNAVAILABLE
+
+    private inner class TurnInterruptionListener(val turn: Turn) : InterruptionListener {
+        override val language: String get() = turn.session.language
+
+        override fun onStatus(status: InterruptionStatus) = onInterruptionStatus(this, status)
+
+        override fun onRecognized(
+            text: String,
+            detectionMs: Long,
+            pauseMs: Long,
+            recognitionMs: Long,
+        ): Boolean = onInterruptionRecognized(this, text, detectionMs, pauseMs, recognitionMs)
+    }
+
     private enum class RemoteMode { INITIAL, WAITING, RECONNECTING, ATTENTION }
 
     private data class PreviewInput(val text: String, val epoch: Long)
+
+    private class QueuedPrompt(val text: String) {
+        var awaiting = false
+        var waitingReported = false
+        var waitingRequest: Request? = null
+        var replyGeneration = 0L
+    }
 
     private class Session(
         val sessionId: String,
         val language: String,
         val rate: Float,
         val streaming: Boolean,
+        val naturalInterruption: Boolean,
         parent: CoroutineContext,
     ) {
         val job = SupervisorJob(parent[Job])
@@ -750,6 +1062,10 @@ class Conversation(
         var replyId = 0L
         var replyJob: Job? = null
         var unmuteSignal: CompletableDeferred<Unit>? = null
+        var interruptionListener: InterruptionListener? = null
+        var queuedPrompt: QueuedPrompt? = null
+        var muteVersion = 0L
+        var interruptionUnavailable = false
     }
 
     private class Turn(

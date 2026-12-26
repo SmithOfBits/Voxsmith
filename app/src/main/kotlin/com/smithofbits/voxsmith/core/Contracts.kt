@@ -27,6 +27,14 @@ interface VoiceOutput {
             }
         }
     }
+    fun setInterruption(listener: InterruptionListener?) {
+        listener?.onStatus(
+            InterruptionStatus(
+                stage = InterruptionStage.UNAVAILABLE,
+                fallback = InterruptionFallback.UNSUPPORTED,
+            )
+        )
+    }
     fun stop()
     fun close()
 }
@@ -55,6 +63,9 @@ interface RemoteSession {
         timing: TurnTiming,
     ): Flow<TurnUpdate> = turn(sessionId, promptId, text)
     suspend fun reply(sessionId: String, request: Request, answer: String)
+    suspend fun awaitInterruptionReady(sessionId: String, onWaiting: (Request?) -> Unit) {
+        check(sessionId)
+    }
 }
 
 sealed interface TurnUpdate {
@@ -92,4 +103,5 @@ data class CallState(
     val replying: Boolean = false,
     val canStopSpeaking: Boolean = phase == Phase.Speaking,
     val diagnostics: TurnDiagnostics? = null,
+    val interruption: InterruptionDiagnostics = InterruptionDiagnostics(),
 )
