@@ -27,6 +27,8 @@ class ConfigCodecTest {
         streaming: Boolean = DEFAULT_STREAMING,
         naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
         backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
+        automaticMicrophoneMute: Boolean = DEFAULT_AUTOMATIC_MICROPHONE_MUTE,
+        callSoundEffects: Boolean = DEFAULT_CALL_SOUND_EFFECTS,
     ) = StoredConfig(
         origin = "https://vox.example.test:8443",
         username = "opencode",
@@ -37,6 +39,8 @@ class ConfigCodecTest {
         streaming = streaming,
         naturalInterruption = naturalInterruption,
         backgroundConversations = backgroundConversations,
+        automaticMicrophoneMute = automaticMicrophoneMute,
+        callSoundEffects = callSoundEffects,
     )
 
     @Test
@@ -51,6 +55,8 @@ class ConfigCodecTest {
         assertTrue("Fresh config default streaming should be on", decoded.streaming)
         assertFalse("Fresh config default natural interruption should be off", decoded.naturalInterruption)
         assertFalse("Fresh config default background conversations should be off", decoded.backgroundConversations)
+        assertTrue("Fresh config default automatic microphone mute should be on", decoded.automaticMicrophoneMute)
+        assertTrue("Fresh config default call sound effects should be on", decoded.callSoundEffects)
         assertEquals(original.backgroundConversations, decoded.backgroundConversations)
         assertEquals(original.selected, decoded.selected)
         assertEquals("ses_selected", decoded.selected?.id)
@@ -228,8 +234,105 @@ class ConfigCodecTest {
     }
 
     @Test
+    fun automaticMicrophoneMuteAndCallSoundEffectsRoundTripIndependently() {
+        val combinations = listOf(
+            false to false,
+            false to true,
+            true to false,
+            true to true,
+        )
+        for ((mute, effects) in combinations) {
+            val original = sampleConfig(
+                streaming = false,
+                naturalInterruption = true,
+                backgroundConversations = true,
+                automaticMicrophoneMute = mute,
+                callSoundEffects = effects,
+            )
+            val decoded = ConfigCodec.decode(ConfigCodec.encode(original))
+            assertNotNull(decoded)
+            assertEquals("automatic microphone mute must round-trip", mute, decoded!!.automaticMicrophoneMute)
+            assertEquals("call sound effects must round-trip", effects, decoded.callSoundEffects)
+            assertFalse("New preferences must not disturb streaming", decoded.streaming)
+            assertTrue("New preferences must not disturb natural interruption", decoded.naturalInterruption)
+            assertTrue("New preferences must not disturb background conversations", decoded.backgroundConversations)
+            assertUnchangedFields(decoded)
+        }
+        val encoded = ConfigCodec.encode(
+            sampleConfig(automaticMicrophoneMute = false, callSoundEffects = false)
+        )
+        assertTrue(encoded.lines().any { it.trim() == "format=2" })
+        assertTrue(encoded.lines().any { it.startsWith("automaticMicrophoneMute=false") })
+        assertTrue(encoded.lines().any { it.startsWith("callSoundEffects=false") })
+        assertTrue(SettingsEnvelope.aad().contentEquals("voxsmith:settings:v1".toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test
+    fun legacyConfigMissingAutomaticMicrophoneMuteAndCallSoundEffectsDefaultsOn() {
+        val encoded = ConfigCodec.encode(
+            sampleConfig(
+                streaming = false,
+                naturalInterruption = true,
+                backgroundConversations = true,
+                automaticMicrophoneMute = false,
+                callSoundEffects = false,
+            )
+        )
+        val legacy = encoded.lines()
+            .filterNot {
+                it.startsWith("automaticMicrophoneMute=") || it.startsWith("callSoundEffects=")
+            }
+            .joinToString("\n")
+        assertFalse(legacy.contains("automaticMicrophoneMute="))
+        assertFalse(legacy.contains("callSoundEffects="))
+        val decoded = ConfigCodec.decode(legacy)
+        assertNotNull(decoded)
+        assertTrue("Legacy missing key must default on", decoded!!.automaticMicrophoneMute)
+        assertEquals(DEFAULT_AUTOMATIC_MICROPHONE_MUTE, decoded.automaticMicrophoneMute)
+        assertTrue("Legacy missing key must default on", decoded.callSoundEffects)
+        assertEquals(DEFAULT_CALL_SOUND_EFFECTS, decoded.callSoundEffects)
+        assertFalse("Other preferences must survive legacy migration", decoded.streaming)
+        assertTrue(decoded.naturalInterruption)
+        assertTrue(decoded.backgroundConversations)
+        assertUnchangedFields(decoded)
+
+        val muteMissingOnly = encoded.lines()
+            .filterNot { it.startsWith("automaticMicrophoneMute=") }
+            .joinToString("\n")
+        val muteDecoded = ConfigCodec.decode(muteMissingOnly)
+        assertNotNull(muteDecoded)
+        assertTrue("Only the missing key must default on", muteDecoded!!.automaticMicrophoneMute)
+        assertFalse("Explicit other preference must survive", muteDecoded.callSoundEffects)
+
+        val effectsMissingOnly = encoded.lines()
+            .filterNot { it.startsWith("callSoundEffects=") }
+            .joinToString("\n")
+        val effectsDecoded = ConfigCodec.decode(effectsMissingOnly)
+        assertNotNull(effectsDecoded)
+        assertFalse("Explicit other preference must survive", effectsDecoded!!.automaticMicrophoneMute)
+        assertTrue("Only the missing key must default on", effectsDecoded.callSoundEffects)
+    }
+
+    @Test
+    fun invalidAutomaticMicrophoneMuteAndCallSoundEffectsValuesFailClosed() {
+        val valid = ConfigCodec.encode(
+            sampleConfig(automaticMicrophoneMute = false, callSoundEffects = false)
+        )
+        listOf("yes", "", "TRUE", "FALSE", "1", "0").forEach { value ->
+            assertNull(
+                "Malformed automaticMicrophoneMute=$value must fail closed",
+                ConfigCodec.decode(replaceProperty(valid, "automaticMicrophoneMute", value)),
+            )
+            assertNull(
+                "Malformed callSoundEffects=$value must fail closed",
+                ConfigCodec.decode(replaceProperty(valid, "callSoundEffects", value)),
+            )
+        }
+    }
+
+    @Test
     fun persistedToStringDoesNotExposeConfigurationOrCredential() {
-        val config = sampleConfig()
+        val config = sampleConfig(automaticMicrophoneMute = false, callSoundEffects = false)
         val hex = Hex.encode(config.credential)
         val rendered = config.toString() + config.selected.toString()
         assertFalse(rendered.contains("vox.example.test"))
@@ -241,6 +344,8 @@ class ConfigCodecTest {
         assertFalse(rendered.contains("Synthetic session title"))
         assertFalse(rendered.contains("/synthetic/project dir"))
         assertFalse(rendered.contains("project-secret"))
+        assertFalse(rendered.contains("automaticMicrophoneMute"))
+        assertFalse(rendered.contains("callSoundEffects"))
     }
 
     @Test

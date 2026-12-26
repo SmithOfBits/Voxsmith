@@ -54,6 +54,8 @@ internal class StoredConfig(
     val streaming: Boolean = DEFAULT_STREAMING,
     val naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
     val backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
+    val automaticMicrophoneMute: Boolean = DEFAULT_AUTOMATIC_MICROPHONE_MUTE,
+    val callSoundEffects: Boolean = DEFAULT_CALL_SOUND_EFFECTS,
 ) {
     override fun toString(): String = "StoredConfig(configured=true)"
 }
@@ -66,6 +68,12 @@ internal const val DEFAULT_NATURAL_INTERRUPTION = false
 
 /** Optional off-by-default background-call setting for legacy configs without a key and fresh/reset settings. */
 internal const val DEFAULT_BACKGROUND_CONVERSATIONS = false
+
+/** On-by-default microphone privacy setting for legacy configs without a key and fresh/reset settings. */
+internal const val DEFAULT_AUTOMATIC_MICROPHONE_MUTE = true
+
+/** On-by-default call sound effects setting for legacy configs without a key and fresh/reset settings. */
+internal const val DEFAULT_CALL_SOUND_EFFECTS = true
 
 internal sealed class ConfigLoad {
     object Missing : ConfigLoad()
@@ -173,6 +181,8 @@ internal object ConfigCodec {
         properties.setProperty("streaming", config.streaming.toString())
         properties.setProperty("naturalInterruption", config.naturalInterruption.toString())
         properties.setProperty("backgroundConversations", config.backgroundConversations.toString())
+        properties.setProperty("automaticMicrophoneMute", config.automaticMicrophoneMute.toString())
+        properties.setProperty("callSoundEffects", config.callSoundEffects.toString())
         config.selected?.let { selected ->
             properties.setProperty("selected.id", selected.id)
             properties.setProperty("selected.title", selected.title)
@@ -227,6 +237,20 @@ internal object ConfigCodec {
             else -> return null
         }
 
+        val automaticMicrophoneMute = when (properties.getProperty("automaticMicrophoneMute")) {
+            null -> DEFAULT_AUTOMATIC_MICROPHONE_MUTE
+            "true" -> true
+            "false" -> false
+            else -> return null
+        }
+
+        val callSoundEffects = when (properties.getProperty("callSoundEffects")) {
+            null -> DEFAULT_CALL_SOUND_EFFECTS
+            "true" -> true
+            "false" -> false
+            else -> return null
+        }
+
         val hasSelected = SELECTED_KEYS.any { properties.getProperty(it) != null }
         val selected = if (hasSelected) decodeSelection(properties) ?: return null else null
 
@@ -244,6 +268,8 @@ internal object ConfigCodec {
             streaming = streaming,
             naturalInterruption = naturalInterruption,
             backgroundConversations = backgroundConversations,
+            automaticMicrophoneMute = automaticMicrophoneMute,
+            callSoundEffects = callSoundEffects,
         )
     }
 

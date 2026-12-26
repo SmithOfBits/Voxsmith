@@ -1457,6 +1457,100 @@ class BackgroundCallServiceTest {
         }
     }
 
+    @Test fun automaticMuteOffSnapshotSurvivesBackgroundAndEmulatorScreenOffUntilSpeechThenEndCleansUp() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        val power = requireNotNull(context.getSystemService(PowerManager::class.java))
+        assumeTrue("Requires non-secure disposable emulator keyguard", keyguard?.isDeviceSecure == false)
+        assumeTrue(
+            "Requires disabled disposable emulator keyguard",
+            shell("locksettings get-disabled").trim() == "true",
+        )
+        val h = installActivityHarness(backgroundConversations = true)
+        var sleepAttempted = false
+        try {
+            onMain {
+                h.vm.automaticMicrophoneMute(false)
+                h.vm.callSoundEffects(false)
+            }
+            await("preferences off at rest") {
+                !h.vm.state.value.automaticMicrophoneMute && !h.vm.state.value.callSoundEffects
+            }
+            onMain { h.vm.start(hasMic = true) }
+            await("background listening") {
+                h.token != null && h.call.active && h.call.phase == Phase.Listening &&
+                    h.input.hasPending && CallNotification.posted(h.context, h.token!!) &&
+                    runningCallService(h.context)?.foreground == true
+            }
+            val token = requireNotNull(h.token)
+            assertFalse("snapshot automatic mute must be off", h.call.microphone.automaticMicrophoneMute)
+            assertFalse("snapshot call sound effects must be off", h.call.microphone.callSoundEffects)
+            assertEquals(listOf(false), h.input.automaticMuteFlags)
+            // ActivityScenario CREATED simulates backgrounding; actual screen-off follows below.
+            h.requireScenario().moveToState(Lifecycle.State.CREATED)
+            await("live in background") {
+                h.call.active && h.call.phase == Phase.Listening && h.input.hasPending &&
+                    h.audio.owned && h.token == token && currentOwner() === h.vm &&
+                    CallNotification.posted(h.context, token) &&
+                    runningCallService(h.context)?.foreground == true
+            }
+            sleepAttempted = true
+            shell("input keyevent KEYCODE_SLEEP")
+            await("display turned off", 5_000L) { !power.isInteractive }
+            repeat(3) { index ->
+                onMain { h.input.respond("") }
+                await("silence ${index + 1} restart while screen off") {
+                    h.call.active && !h.call.muted && h.call.phase == Phase.Listening &&
+                        h.input.hasPending && h.input.captures == index + 2 &&
+                        h.token == token && currentOwner() === h.vm &&
+                        CallNotification.posted(h.context, token) &&
+                        runningCallService(h.context)?.foreground == true &&
+                        !power.isInteractive
+                }
+            }
+            assertNull("silent retries must not surface an error", h.call.error)
+            assertEquals(3, h.call.microphone.restartCount)
+            assertEquals(listOf(false, false, false, false), h.input.automaticMuteFlags)
+            onMain { h.input.respond(PROMPT_TEXT) }
+            await("speech turn while screen off") {
+                h.call.active && h.call.phase == Phase.Waiting &&
+                    h.call.transcript == listOf(Line(true, PROMPT_TEXT)) &&
+                    h.remote.submissions.size == 1 && h.remote.active == 1 &&
+                    h.token == token && currentOwner() === h.vm &&
+                    CallNotification.posted(h.context, token) &&
+                    runningCallService(h.context)?.foreground == true &&
+                    !power.isInteractive
+            }
+            assertTrue("call audio must remain owned", h.audio.owned)
+            assertFalse("screen must remain off during turn", power.isInteractive)
+            assertEquals(4, h.input.captures)
+            assertEquals(listOf(false, false, false, false), h.input.automaticMuteFlags)
+            assertEquals(1, h.audio.acquires)
+            assertEquals(0, h.audio.releases)
+            onMain { h.vm.end() }
+            await("enabled call cleanup") {
+                h.token == null && !h.call.active && h.audio.releases == 1 &&
+                    h.output.closes == 1 && !h.input.hasPending &&
+                    h.remote.active == 0 && h.remote.cancels == 1 &&
+                    activeCallNotification(h.context) == null &&
+                    runningCallService(h.context) == null
+            }
+            assertFalse(h.audio.owned)
+            assertEquals(4, h.input.captures)
+            assertEquals(1, h.remote.submissions.size)
+        } finally {
+            try {
+                if (sleepAttempted) {
+                    shell("input keyevent KEYCODE_WAKEUP")
+                    await("display interactive after wakeup", 5_000L) { power.isInteractive }
+                    assertTrue("display must be interactive after wakeup", power.isInteractive)
+                }
+            } finally {
+                cleanup(h)
+            }
+        }
+    }
+
     @Test fun fourInterruptionAndBackgroundCombinationsKeepSinglePipelineAndCleanQueuedTurns() {
         for (backgroundEnabled in listOf(false, true)) {
             for (naturalInterruption in listOf(false, true)) {
@@ -1874,6 +1968,14 @@ class BackgroundCallServiceTest {
         onMain { runCatching { pi.send() } }
     }
 
+    private fun shell(command: String): String {
+        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand(command)
+        return ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use {
+            it.readText()
+        }
+    }
+
     private fun isQemuAvd(): Boolean {
         fun prop(name: String): String? = runCatching {
             val fd = InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -2076,6 +2178,7 @@ private class FakeCallAudio : CallAudio {
 private class FakeCallInput : VoiceInput {
     @Volatile var captures = 0
     @Volatile var stops = 0
+    @Volatile var automaticMuteFlags: List<Boolean> = emptyList()
     @Volatile private var pending: Pending? = null
     val hasPending: Boolean get() = pending?.gate?.isActive == true
 
@@ -2089,7 +2192,15 @@ private class FakeCallInput : VoiceInput {
         }
     }
 
-    override suspend fun listen(language: String, onEnd: () -> Unit): String {
+    override suspend fun listen(language: String, onEnd: () -> Unit): String =
+        listen(language, true, onEnd)
+
+    override suspend fun listen(
+        language: String,
+        automaticMicrophoneMute: Boolean,
+        onEnd: () -> Unit,
+    ): String {
+        automaticMuteFlags = automaticMuteFlags + automaticMicrophoneMute
         captures += 1
         val entry = Pending(onEnd)
         pending = entry

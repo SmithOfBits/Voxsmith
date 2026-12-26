@@ -1,13 +1,8 @@
 package com.smithofbits.voxsmith.app
 
-import android.Manifest
-import android.app.AppOpsManager
 import android.app.Application
 import android.app.KeyguardManager
-import android.content.pm.PackageManager
-import android.media.AudioManager
 import android.os.PowerManager
-import android.os.Process
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.smithofbits.voxsmith.core.CallState
@@ -22,6 +17,7 @@ import com.smithofbits.voxsmith.speech.prepareSpeech
 import com.smithofbits.voxsmith.voice.AndroidCallAudio
 import com.smithofbits.voxsmith.voice.AndroidVoiceInput
 import com.smithofbits.voxsmith.voice.AndroidVoiceOutput
+import com.smithofbits.voxsmith.voice.MicrophoneAccess
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +79,8 @@ private class PendingBackground(
     val hasMic: Boolean,
     val streaming: Boolean,
     val naturalInterruption: Boolean,
+    val automaticMicrophoneMute: Boolean,
+    val callSoundEffects: Boolean,
 )
 
 /**
@@ -163,6 +161,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                             streaming = config.streaming,
                             naturalInterruption = config.naturalInterruption,
                             backgroundConversations = config.backgroundConversations,
+                            automaticMicrophoneMute = config.automaticMicrophoneMute,
+                            callSoundEffects = config.callSoundEffects,
                             saved = true,
                             selected = config.selected?.toSession(),
                         )
@@ -394,6 +394,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                         streaming = current.streaming,
                         naturalInterruption = current.naturalInterruption,
                         backgroundConversations = current.backgroundConversations,
+                        automaticMicrophoneMute = current.automaticMicrophoneMute,
+                        callSoundEffects = current.callSoundEffects,
                         selected = restoredSelection?.toStoredSelection(),
                         credential = blob,
                     )
@@ -585,6 +587,18 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.saved) schedulePreferencePersist()
     }
 
+    fun automaticMicrophoneMute(enabled: Boolean) {
+        if (_state.value.automaticMicrophoneMute == enabled) return
+        _state.update { it.copy(automaticMicrophoneMute = enabled) }
+        if (_state.value.saved) schedulePreferencePersist()
+    }
+
+    fun callSoundEffects(enabled: Boolean) {
+        if (_state.value.callSoundEffects == enabled) return
+        _state.update { it.copy(callSoundEffects = enabled) }
+        if (_state.value.saved) schedulePreferencePersist()
+    }
+
     fun dismissBackgroundIssue() {
         _backgroundIssue.value = null
     }
@@ -666,6 +680,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                 hasMic = false,
                 streaming = snapshot.streaming,
                 naturalInterruption = snapshot.naturalInterruption,
+                automaticMicrophoneMute = snapshot.automaticMicrophoneMute,
+                callSoundEffects = snapshot.callSoundEffects,
             )
             return
         }
@@ -681,6 +697,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
             hasMic = hasMic,
             streaming = snapshot.streaming,
             naturalInterruption = snapshot.naturalInterruption,
+            automaticMicrophoneMute = snapshot.automaticMicrophoneMute,
+            callSoundEffects = snapshot.callSoundEffects,
         )
     }
 
@@ -839,6 +857,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
             hasMic = pending.hasMic,
             streaming = pending.streaming,
             naturalInterruption = pending.naturalInterruption,
+            automaticMicrophoneMute = pending.automaticMicrophoneMute,
+            callSoundEffects = pending.callSoundEffects,
         )
         if (!started) {
             finishBackgroundToken(token)
@@ -1002,6 +1022,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                     streaming = current.streaming,
                     naturalInterruption = current.naturalInterruption,
                     backgroundConversations = current.backgroundConversations,
+                    automaticMicrophoneMute = current.automaticMicrophoneMute,
+                    callSoundEffects = current.callSoundEffects,
                     selected = current.selected?.toStoredSelection() ?: base.selected,
                     credential = base.credential,
                 )
@@ -1027,6 +1049,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
             stored.streaming != current.streaming ||
             stored.naturalInterruption != current.naturalInterruption ||
             stored.backgroundConversations != current.backgroundConversations ||
+            stored.automaticMicrophoneMute != current.automaticMicrophoneMute ||
+            stored.callSoundEffects != current.callSoundEffects ||
             stored.selected != selected
         ) {
             schedulePreferencePersist()
@@ -1088,6 +1112,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
         hasMic: Boolean,
         streaming: Boolean,
         naturalInterruption: Boolean,
+        automaticMicrophoneMute: Boolean,
+        callSoundEffects: Boolean,
     ): Boolean {
         return try {
             val conversation = ensureConversation(client)
@@ -1098,6 +1124,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                 hasMic,
                 streaming = streaming,
                 naturalInterruption = naturalInterruption,
+                automaticMicrophoneMute = automaticMicrophoneMute,
+                callSoundEffects = callSoundEffects,
             )
             if (_state.value.error != null) {
                 _state.update { it.copy(error = null) }
@@ -1132,6 +1160,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
             hasMic = hasMic,
             streaming = snapshot.streaming,
             naturalInterruption = snapshot.naturalInterruption,
+            automaticMicrophoneMute = snapshot.automaticMicrophoneMute,
+            callSoundEffects = snapshot.callSoundEffects,
         )
         _backgroundToken.value = token
         cancelPendingBackgroundJob()
@@ -1260,41 +1290,17 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
     private fun notificationsAvailable(create: Boolean = false): Boolean =
         runCatching { CallNotification.available(appContext, create = create) }.getOrDefault(false)
 
-    private fun hasRecordAudioPermission(): Boolean =
-        runCatching {
-            appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
-
-    private fun hasRecordAudioAppOp(): Boolean {
-        val ops = runCatching { appContext.getSystemService(AppOpsManager::class.java) }.getOrNull()
-            ?: return false
-        val mode = runCatching {
-            ops.checkOpNoThrow(
-                AppOpsManager.OPSTR_RECORD_AUDIO,
-                Process.myUid(),
-                appContext.packageName,
-            )
-        }.getOrNull() ?: return false
-        return mode == AppOpsManager.MODE_ALLOWED ||
-            mode == AppOpsManager.MODE_FOREGROUND ||
-            mode == AppOpsManager.MODE_DEFAULT
-    }
-
-    private fun isMicrophoneGloballyMuted(): Boolean {
-        val manager = runCatching { appContext.getSystemService(AudioManager::class.java) }.getOrNull()
-            ?: return true
-        return runCatching { manager.isMicrophoneMute }.getOrDefault(true)
-    }
-
     private fun microphoneUsable(): Boolean =
-        hasRecordAudioPermission() && hasRecordAudioAppOp() && !isMicrophoneGloballyMuted()
+        MicrophoneAccess.hasRecordAudioPermission(appContext) &&
+            MicrophoneAccess.hasRecordAudioAppOp(appContext) &&
+            !MicrophoneAccess.isMicrophoneGloballyMuted(appContext)
 
     private fun microphoneReady(hasMic: Boolean): Boolean =
         hasMic && microphoneUsable()
 
     private fun microphoneIssue(hasMic: Boolean): String = when {
-        !hasMic || !hasRecordAudioPermission() || !hasRecordAudioAppOp() ->
+        !hasMic || !MicrophoneAccess.hasRecordAudioPermission(appContext) ||
+            !MicrophoneAccess.hasRecordAudioAppOp(appContext) ->
             Conversation.MICROPHONE_REQUIRED
         else -> MICROPHONE_MUTED_MESSAGE
     }

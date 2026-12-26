@@ -73,6 +73,8 @@ class AppConfigStorageTest {
                 streaming = false,
                 naturalInterruption = false,
                 backgroundConversations = false,
+                automaticMicrophoneMute = false,
+                callSoundEffects = false,
             )
             assertTrue(storage.write(first))
             val file = File(directory, AppConfigStorage.FILE_NAME)
@@ -89,6 +91,8 @@ class AppConfigStorageTest {
             assertFalse(rawText.contains("credential="))
             assertFalse(rawText.contains("naturalInterruption"))
             assertFalse(rawText.contains("backgroundConversations"))
+            assertFalse(rawText.contains("automaticMicrophoneMute"))
+            assertFalse(rawText.contains("callSoundEffects"))
 
             val loaded = storage.load()
             assertTrue(loaded is ConfigLoad.Loaded)
@@ -100,6 +104,8 @@ class AppConfigStorageTest {
             assertFalse("Explicit streaming=false should persist", stored.streaming)
             assertFalse("Explicit naturalInterruption=false should persist", stored.naturalInterruption)
             assertFalse("Explicit backgroundConversations=false should persist", stored.backgroundConversations)
+            assertFalse("Explicit automaticMicrophoneMute=false should persist", stored.automaticMicrophoneMute)
+            assertFalse("Explicit callSoundEffects=false should persist", stored.callSoundEffects)
             assertEquals(firstSelection, stored.selected)
             assertTrue(first.credential.contentEquals(stored.credential))
 
@@ -113,6 +119,8 @@ class AppConfigStorageTest {
                 streaming = true,
                 naturalInterruption = true,
                 backgroundConversations = true,
+                automaticMicrophoneMute = true,
+                callSoundEffects = true,
             )
             assertTrue("Overwriting an existing config should succeed", storage.write(second))
             val secondLoaded = storage.load() as ConfigLoad.Loaded
@@ -122,6 +130,8 @@ class AppConfigStorageTest {
             assertTrue("Explicit streaming=true should persist", secondLoaded.config.streaming)
             assertTrue("Explicit naturalInterruption=true should persist", secondLoaded.config.naturalInterruption)
             assertTrue("Explicit backgroundConversations=true should persist", secondLoaded.config.backgroundConversations)
+            assertTrue("Explicit automaticMicrophoneMute=true should persist", secondLoaded.config.automaticMicrophoneMute)
+            assertTrue("Explicit callSoundEffects=true should persist", secondLoaded.config.callSoundEffects)
             assertNull(secondLoaded.config.selected)
 
             val tampered = raw.copyOf()

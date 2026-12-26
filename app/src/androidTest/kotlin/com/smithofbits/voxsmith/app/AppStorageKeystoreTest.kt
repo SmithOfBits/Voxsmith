@@ -83,6 +83,8 @@ class AppStorageKeystoreTest {
                 selected = syntheticSelection,
                 credential = credentialBlob,
                 streaming = false,
+                automaticMicrophoneMute = false,
+                callSoundEffects = false,
             )
             assertTrue("Encrypted config write should succeed", sandbox.storage.write(config))
             assertFalse(
@@ -108,6 +110,8 @@ class AppStorageKeystoreTest {
                 "credential=",
                 "selected.id",
                 "opencode",
+                "automaticMicrophoneMute",
+                "callSoundEffects",
             )
             for (value in forbiddenAtRest) {
                 assertFalse(
@@ -128,6 +132,8 @@ class AppStorageKeystoreTest {
             assertEquals("en-US", stored.language)
             assertEquals(1.25f, stored.rate, 0f)
             assertFalse("Explicit streaming=false should round-trip", stored.streaming)
+            assertFalse("Explicit automaticMicrophoneMute=false should round-trip", stored.automaticMicrophoneMute)
+            assertFalse("Explicit callSoundEffects=false should round-trip", stored.callSoundEffects)
             assertEquals(syntheticSelection, stored.selected)
             assertArrayEquals(credentialBlob, stored.credential)
             assertEquals(
@@ -339,6 +345,73 @@ class AppStorageKeystoreTest {
                 sandbox.cipher.decrypt(credentialBlob, innerAad),
             )
             assertFalse("Fresh/reset default stays off", DEFAULT_BACKGROUND_CONVERSATIONS)
+        } finally {
+            sandbox.cleanup()
+        }
+    }
+
+    @Test
+    fun automaticMicrophoneMuteAndCallSoundEffectsLegacyDefaultsOnRoundTripAndReset() {
+        val sandbox = sandbox()
+        try {
+            val secret = syntheticSecret()
+            val innerAad = CredentialBinding.aad(syntheticOrigin, syntheticUsername)
+            val credentialBlob = sandbox.cipher.encrypt(secret, innerAad)
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            fun config(mute: Boolean, effects: Boolean, streaming: Boolean = false) = StoredConfig(
+                origin = syntheticOrigin, username = syntheticUsername, language = "en-US",
+                rate = 1f, selected = syntheticSelection, credential = credentialBlob,
+                streaming = streaming, naturalInterruption = !streaming,
+                backgroundConversations = !streaming,
+                automaticMicrophoneMute = mute, callSoundEffects = effects,
+            )
+            val legacyPlaintext = ConfigCodec.encode(config(mute = false, effects = false))
+                .lines()
+                .filterNot {
+                    it.startsWith("automaticMicrophoneMute=") || it.startsWith("callSoundEffects=")
+                }
+                .joinToString("\n")
+            assertFalse(legacyPlaintext.contains("automaticMicrophoneMute=") || legacyPlaintext.contains("callSoundEffects="))
+            val encryptedLegacy = sandbox.cipher.encrypt(legacyPlaintext, SettingsEnvelope.aad())
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            assertTrue("Expected sandbox directory creation", sandbox.directory.mkdirs())
+            configFile(sandbox).writeBytes(encryptedLegacy)
+
+            val legacyLoaded = sandbox.storage.load()
+            assertTrue("Expected a loaded legacy config, got $legacyLoaded", legacyLoaded is ConfigLoad.Loaded)
+            val legacy = (legacyLoaded as ConfigLoad.Loaded).config
+            assertTrue("Legacy missing keys must default on", legacy.automaticMicrophoneMute && legacy.callSoundEffects)
+            assertFalse("Other preferences survive legacy migration", legacy.streaming)
+            assertTrue(legacy.naturalInterruption && legacy.backgroundConversations)
+            assertEquals(syntheticSelection, legacy.selected)
+            assertArrayEquals(credentialBlob, legacy.credential)
+            assertEquals(secret, sandbox.cipher.decrypt(legacy.credential, innerAad))
+
+            assertTrue("Explicit preference write should succeed", sandbox.storage.write(
+                config(mute = false, effects = true, streaming = true)
+            ))
+            val stored = (sandbox.storage.load() as ConfigLoad.Loaded).config
+            assertFalse("Explicit automaticMicrophoneMute=false must round-trip", stored.automaticMicrophoneMute)
+            assertTrue("Explicit callSoundEffects=true must round-trip", stored.callSoundEffects)
+            assertTrue("Other preferences stay independent", stored.streaming)
+            assertArrayEquals(credentialBlob, stored.credential)
+            val raw = configFile(sandbox).readBytes()
+            for (key in listOf("automaticMicrophoneMute", "callSoundEffects")) {
+                assertFalse(
+                    "Encrypted settings must not expose the preference key",
+                    containsBytes(raw, key.toByteArray(Charsets.UTF_8)),
+                )
+            }
+
+            assertTrue(sandbox.storage.delete())
+            assertTrue("Forget/reset should remove saved settings", sandbox.storage.load() is ConfigLoad.Missing)
+            assertTrue("Forget/reset should remove the Keystore key", sandbox.cipher.deleteKey())
+            assertNull(
+                "Old encrypted credential must be unusable after reset",
+                sandbox.cipher.decrypt(credentialBlob, innerAad),
+            )
+            assertTrue("Fresh/reset default stays enabled", DEFAULT_AUTOMATIC_MICROPHONE_MUTE)
+            assertTrue("Fresh/reset default stays enabled", DEFAULT_CALL_SOUND_EFFECTS)
         } finally {
             sandbox.cleanup()
         }

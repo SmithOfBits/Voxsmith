@@ -21,6 +21,10 @@ class AppStateTest {
         assertFalse("Fresh settings default natural interruption off", state.naturalInterruption)
         assertFalse(DEFAULT_BACKGROUND_CONVERSATIONS)
         assertFalse("Fresh settings default background conversations off", state.backgroundConversations)
+        assertTrue(DEFAULT_AUTOMATIC_MICROPHONE_MUTE)
+        assertTrue("Fresh settings default automatic microphone mute on", state.automaticMicrophoneMute)
+        assertTrue(DEFAULT_CALL_SOUND_EFFECTS)
+        assertTrue("Fresh settings default call sound effects on", state.callSoundEffects)
         assertFalse(state.saved)
         assertNull(state.version)
         assertFalse(state.busy)
@@ -42,6 +46,8 @@ class AppStateTest {
             streaming = false,
             naturalInterruption = true,
             backgroundConversations = true,
+            automaticMicrophoneMute = false,
+            callSoundEffects = false,
             saved = true,
             busy = true,
             version = "2.6.7",
@@ -57,6 +63,8 @@ class AppStateTest {
         assertFalse(updated.streaming)
         assertTrue(updated.naturalInterruption)
         assertTrue(updated.backgroundConversations)
+        assertFalse(updated.automaticMicrophoneMute)
+        assertFalse(updated.callSoundEffects)
         assertTrue(updated.saved)
         assertTrue(updated.busy)
         assertEquals("2.6.7", updated.version)
@@ -107,6 +115,36 @@ class AppStateTest {
         assertFalse(onlyNaturalOff.naturalInterruption)
         assertTrue("Turning natural interruption off must keep background", onlyNaturalOff.backgroundConversations)
         assertFalse("Turning natural interruption off must keep streaming", onlyNaturalOff.streaming)
+    }
+
+    @Test
+    fun automaticMicrophoneMuteAndCallSoundEffectsDefaultResetAndStayIndependent() {
+        val changed = AppState(
+            streaming = false,
+            naturalInterruption = true,
+            backgroundConversations = true,
+            automaticMicrophoneMute = false,
+            callSoundEffects = false,
+            saved = true,
+        )
+        assertFalse(changed.automaticMicrophoneMute)
+        assertFalse(changed.callSoundEffects)
+        val muteOffOnly = changed.copy(automaticMicrophoneMute = false, callSoundEffects = true)
+        assertFalse(muteOffOnly.automaticMicrophoneMute)
+        assertTrue("Turning microphone mute off must keep sound effects", muteOffOnly.callSoundEffects)
+        assertFalse("Turning microphone mute off must keep streaming", muteOffOnly.streaming)
+        assertTrue("Turning microphone mute off must keep natural interruption", muteOffOnly.naturalInterruption)
+        assertTrue("Turning microphone mute off must keep background calls", muteOffOnly.backgroundConversations)
+        val effectsOffOnly = changed.copy(automaticMicrophoneMute = true, callSoundEffects = false)
+        assertTrue("Turning sound effects off must keep automatic microphone mute", effectsOffOnly.automaticMicrophoneMute)
+        assertFalse(effectsOffOnly.callSoundEffects)
+        assertFalse("Turning sound effects off must keep streaming", effectsOffOnly.streaming)
+        val reset = AppState()
+        assertEquals(DEFAULT_AUTOMATIC_MICROPHONE_MUTE, reset.automaticMicrophoneMute)
+        assertEquals(DEFAULT_CALL_SOUND_EFFECTS, reset.callSoundEffects)
+        assertTrue("Reset restores automatic microphone mute on", reset.automaticMicrophoneMute)
+        assertTrue("Reset restores call sound effects on", reset.callSoundEffects)
+        assertFalse(reset.saved)
     }
 
     @Test

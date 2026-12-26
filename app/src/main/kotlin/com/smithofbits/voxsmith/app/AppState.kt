@@ -15,6 +15,8 @@ data class AppState(
     val streaming: Boolean = DEFAULT_STREAMING,
     val naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
     val backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
+    val automaticMicrophoneMute: Boolean = DEFAULT_AUTOMATIC_MICROPHONE_MUTE,
+    val callSoundEffects: Boolean = DEFAULT_CALL_SOUND_EFFECTS,
     val saved: Boolean = false,
     val version: String? = null,
     val busy: Boolean = false,
@@ -29,5 +31,7 @@ data class AppState(
             "more=$more, selected=${selected != null}, language=${if (language.isNotEmpty()) "set" else "none"}, " +
             "rate=${if (rate.isFinite()) "set" else "invalid"}, streaming=$streaming, " +
             "naturalInterruption=$naturalInterruption, " +
-            "backgroundConversations=$backgroundConversations)"
+            "backgroundConversations=$backgroundConversations, " +
+            "automaticMicrophoneMute=$automaticMicrophoneMute, " +
+            "callSoundEffects=$callSoundEffects)"
 }
