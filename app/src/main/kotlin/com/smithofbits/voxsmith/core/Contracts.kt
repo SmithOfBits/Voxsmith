@@ -45,6 +45,7 @@ interface CallAudio {
     val routes: StateFlow<List<Route>>
     val selected: StateFlow<Int?>
     fun acquire(onLost: () -> Unit)
+    fun acquireWithPause(onLost: () -> Unit, onPause: () -> Unit) = acquire(onLost)
     fun select(id: Int?): Boolean
     fun release()
 }
@@ -104,4 +105,6 @@ data class CallState(
     val canStopSpeaking: Boolean = phase == Phase.Speaking,
     val diagnostics: TurnDiagnostics? = null,
     val interruption: InterruptionDiagnostics = InterruptionDiagnostics(),
+    val audioPaused: Boolean = false,
+    val muteRevision: Long = 0L,
 )

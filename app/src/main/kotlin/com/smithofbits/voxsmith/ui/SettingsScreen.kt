@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.smithofbits.voxsmith.app.DEFAULT_BACKGROUND_CONVERSATIONS
 import com.smithofbits.voxsmith.app.DEFAULT_NATURAL_INTERRUPTION
 import java.net.URI
 import java.util.Locale
@@ -72,7 +73,9 @@ import kotlin.math.round
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val APP_VERSION = "0.3.0"
+private const val APP_VERSION = "0.4.0"
+private const val BACKGROUND_CONVERSATIONS_DESCRIPTION =
+    "Keep the call running in the background or with the screen locked. The microphone may remain active until you mute or end the call. Ongoing notification controls show call status and provide Mute, Unmute, and End. Applies to the next call."
 private const val MIN_RATE = 0.5f
 private const val MAX_RATE = 2.0f
 private const val RATE_STEPS = 14
@@ -141,6 +144,8 @@ fun SettingsScreen(
     onBrowseSessions: () -> Unit,
     naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
     onNaturalInterruption: (Boolean) -> Unit = {},
+    backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
+    onBackgroundConversations: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val vx = VoxTheme.colors
@@ -757,6 +762,33 @@ fun SettingsScreen(
                 )
             }
 
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Background conversations",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        BACKGROUND_CONVERSATIONS_DESCRIPTION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = backgroundConversations,
+                    onCheckedChange = onBackgroundConversations,
+                    enabled = !callActive,
+                    modifier = Modifier.semantics { contentDescription = "Background conversations" },
+                )
+            }
+
             Spacer(Modifier.height(20.dp))
             VoxBanner(
                 tone = BannerTone.Warning,
@@ -780,7 +812,11 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Credentials are encrypted on this device. Transcripts stay in memory and clear when a call ends. Calls stop when Voxsmith leaves the foreground or the screen locks.",
+                        if (backgroundConversations) {
+                            "Credentials are encrypted on this device. Transcripts stay in memory and clear when a call ends. Background conversations may keep the microphone active until you mute or end the call, with ongoing notification controls."
+                        } else {
+                            "Credentials are encrypted on this device. Transcripts stay in memory and clear when a call ends. Calls stop when Voxsmith leaves the foreground or the screen locks."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                     )
@@ -788,7 +824,8 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(18.dp))
             Text(
-                text = "Voxsmith $APP_VERSION · foreground-only voice client",
+                text = "Voxsmith $APP_VERSION · " +
+                    if (backgroundConversations) "background-capable voice client" else "foreground-only voice client",
                 style = MaterialTheme.typography.labelSmall,
                 color = cs.onSurfaceVariant,
                 textAlign = TextAlign.Center,

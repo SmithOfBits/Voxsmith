@@ -106,12 +106,15 @@ fun CallScreen(
     onRoute: (Int) -> Unit,
     onReply: (Request, String) -> Unit,
     onOpenAppSettings: () -> Unit,
+    onResumeAudio: () -> Unit = {},
+    pendingStart: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
     val active = call.active
     val ending = call.phase == Phase.Ending
+    val audioPaused = active && call.audioPaused && !ending
     val request = call.request
     val showRequest = active && request != null && !ending
     var requestTopPx by remember { mutableIntStateOf(0) }
@@ -122,6 +125,7 @@ fun CallScreen(
     val topBarStatus = when {
         !active -> "CALL"
         request != null -> "Reply needed"
+        audioPaused -> "Paused"
         call.muted -> "Muted"
         else -> when (call.phase) {
             Phase.Ready -> "In call"
@@ -188,7 +192,11 @@ fun CallScreen(
             ) {
                 VoxIconButton(
                     glyph = Glyph.Back,
-                    contentDescription = if (active) "End call and go back" else "Back to sessions",
+                    contentDescription = when {
+                        pendingStart -> "Cancel connecting call"
+                        active -> "End call and go back"
+                        else -> "Back to sessions"
+                    },
                     onClick = onBack,
                     tint = cs.onSurface,
                 )
@@ -207,7 +215,7 @@ fun CallScreen(
                         .weight(1f)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                if (active) {
+                if (active && !pendingStart) {
                     Spacer(Modifier.width(4.dp))
                     PlaybackDiagnosticsButton(
                         diagnostics = call.diagnostics,
@@ -258,6 +266,16 @@ fun CallScreen(
 
                 Spacer(Modifier.height(18.dp))
                 CallStatusCard(call = call, host = host)
+                if (audioPaused) {
+                    Spacer(Modifier.height(10.dp))
+                    VoxPrimaryButton(
+                        text = "Resume audio",
+                        onClick = onResumeAudio,
+                        glyph = Glyph.Speaker,
+                        minHeight = 52.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 if (call.error != null) {
                     Spacer(Modifier.height(12.dp))
@@ -296,6 +314,7 @@ fun CallScreen(
                             RequestPanel(
                                 request = request,
                                 replying = call.replying,
+                                audioPaused = audioPaused,
                                 onReply = onReply,
                                 modifier = Modifier.onGloballyPositioned { coordinates ->
                                     requestTopPx = coordinates.positionInParent().y.toInt()
@@ -321,6 +340,8 @@ fun CallScreen(
                 muted = call.muted,
                 interruption = call.interruption,
                 phase = call.phase,
+                audioPaused = audioPaused,
+                pendingStart = pendingStart,
                 canStopSpeaking = call.canStopSpeaking,
                 hasSession = session != null,
                 routes = routes,
@@ -356,85 +377,99 @@ private fun CallStatusCard(call: CallState, host: String) {
     val vx = VoxTheme.colors
     val phase = call.phase
     val active = call.active
+    val paused = active && call.audioPaused && phase != Phase.Ending
 
-    val spec = when (phase) {
-        Phase.Ready -> if (active) {
-            StatusSpec("Call open", "Connected to $host. Speak when you're ready.", vx.success, true)
-        } else {
-            StatusSpec("Ready when you are", "No active call. Start whenever you're ready.", cs.onSurfaceVariant, false)
-        }
-
-        Phase.Connecting -> StatusSpec(
-            title = "Connecting…",
-            subtitle = "Checking the session and preparing offline voices on this device.",
-            accent = cs.primary,
-            pulse = true,
+    val spec = if (paused) {
+        StatusSpec(
+            title = "Paused",
+            subtitle = if (call.muted) {
+                "Call audio is paused. Microphone is muted. Tap Resume audio to continue."
+            } else {
+                "Call audio is paused. Tap Resume audio to continue."
+            },
+            accent = vx.warning,
+            pulse = false,
         )
+    } else {
+        when (phase) {
+            Phase.Ready -> if (active) {
+                StatusSpec("Call open", "Connected to $host. Speak when you're ready.", vx.success, true)
+            } else {
+                StatusSpec("Ready when you are", "No active call. Start whenever you're ready.", cs.onSurfaceVariant, false)
+            }
 
-        Phase.Listening -> StatusSpec(
-            title = "Listening",
-            subtitle = "Connected · speak, then pause to send.",
-            accent = vx.success,
-            pulse = true,
-        )
-
-        Phase.Transcribing -> StatusSpec(
-            title = "Transcribing…",
-            subtitle = "Connected · turning your speech into text.",
-            accent = cs.primary,
-            pulse = true,
-        )
-
-        Phase.Waiting -> if (active && call.request != null) {
-            StatusSpec(
-                title = "Waiting for your answer",
-                subtitle = "Connected · review the request below.",
+            Phase.Connecting -> StatusSpec(
+                title = "Connecting…",
+                subtitle = "Checking the session and preparing offline voices on this device.",
                 accent = cs.primary,
                 pulse = true,
             )
-        } else {
-            StatusSpec(
-                title = "Waiting",
-                subtitle = "Connected · the agent is working or waiting for your next input.",
+
+            Phase.Listening -> StatusSpec(
+                title = "Listening",
+                subtitle = "Connected · speak, then pause to send.",
+                accent = vx.success,
+                pulse = true,
+            )
+
+            Phase.Transcribing -> StatusSpec(
+                title = "Transcribing…",
+                subtitle = "Connected · turning your speech into text.",
+                accent = cs.primary,
+                pulse = true,
+            )
+
+            Phase.Waiting -> if (active && call.request != null) {
+                StatusSpec(
+                    title = "Waiting for your answer",
+                    subtitle = "Connected · review the request below.",
+                    accent = cs.primary,
+                    pulse = true,
+                )
+            } else {
+                StatusSpec(
+                    title = "Waiting",
+                    subtitle = "Connected · the agent is working or waiting for your next input.",
+                    accent = vx.warning,
+                    pulse = true,
+                )
+            }
+
+            Phase.Speaking -> StatusSpec(
+                title = "Speaking",
+                subtitle = "Connected · playing the reply aloud.",
+                accent = cs.primary,
+                pulse = true,
+            )
+
+            Phase.Muted -> StatusSpec(
+                title = "Muted",
+                subtitle = if (active) "Microphone is muted. The call stays connected." else "Microphone is muted.",
+                accent = cs.onSurfaceVariant,
+                pulse = false,
+            )
+
+            Phase.Reconnecting -> StatusSpec(
+                title = "Reconnecting…",
+                subtitle = "Connection interrupted. Reconnecting to $host and resyncing.",
                 accent = vx.warning,
                 pulse = true,
             )
+
+            Phase.Error -> StatusSpec(
+                title = "Call problem",
+                subtitle = "The previous call ended. Check the message below, then start a new call.",
+                accent = cs.error,
+                pulse = false,
+            )
+
+            Phase.Ending -> StatusSpec(
+                title = "Ending call…",
+                subtitle = "Closing the call and clearing the transcript.",
+                accent = cs.onSurfaceVariant,
+                pulse = false,
+            )
         }
-
-        Phase.Speaking -> StatusSpec(
-            title = "Speaking",
-            subtitle = "Connected · playing the reply aloud.",
-            accent = cs.primary,
-            pulse = true,
-        )
-
-        Phase.Muted -> StatusSpec(
-            title = "Muted",
-            subtitle = if (active) "Microphone is muted. The call stays connected." else "Microphone is muted.",
-            accent = cs.onSurfaceVariant,
-            pulse = false,
-        )
-
-        Phase.Reconnecting -> StatusSpec(
-            title = "Reconnecting…",
-            subtitle = "Connection interrupted. Reconnecting to $host and resyncing.",
-            accent = vx.warning,
-            pulse = true,
-        )
-
-        Phase.Error -> StatusSpec(
-            title = "Call problem",
-            subtitle = "The previous call ended. Check the message below, then start a new call.",
-            accent = cs.error,
-            pulse = false,
-        )
-
-        Phase.Ending -> StatusSpec(
-            title = "Ending call…",
-            subtitle = "Closing the call and clearing the transcript.",
-            accent = cs.onSurfaceVariant,
-            pulse = false,
-        )
     }
 
     val badgeText: String
@@ -449,6 +484,12 @@ private fun CallStatusCard(call: CallState, host: String) {
             }
             badgeContainer = cs.surfaceContainerHigh
             badgeContent = cs.onSurfaceVariant
+        }
+
+        paused -> {
+            badgeText = "Paused"
+            badgeContainer = vx.warningContainer
+            badgeContent = vx.onWarningContainer
         }
 
         phase == Phase.Reconnecting -> {
@@ -559,7 +600,7 @@ private fun CallIntroCard() {
             Spacer(Modifier.height(12.dp))
             IntroRow(Glyph.Lock, "The transcript lives in memory only and clears when the call ends.")
             Spacer(Modifier.height(12.dp))
-            IntroRow(Glyph.Info, "Calls are foreground-only: leaving Voxsmith or locking the screen ends the call.")
+            IntroRow(Glyph.Info, "Calls end when Voxsmith leaves the foreground or the screen locks unless Background conversations is enabled; if enabled, the microphone may remain active until you mute or end the call.")
         }
     }
 }
@@ -607,12 +648,14 @@ private fun TranscriptBlock(call: CallState, hasRequest: Boolean) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusIndicator(
-                        accent = cs.primary,
-                        pulse = call.phase == Phase.Listening || call.phase == Phase.Transcribing,
+                        accent = if (call.audioPaused) VoxTheme.colors.warning else cs.primary,
+                        pulse = !call.audioPaused && (call.phase == Phase.Listening || call.phase == Phase.Transcribing),
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        text = when (call.phase) {
+                        text = if (call.audioPaused && call.phase != Phase.Ending) {
+                            "Audio is paused. Tap Resume audio to continue."
+                        } else when (call.phase) {
                             Phase.Connecting -> "Setting up the call…"
                             Phase.Listening -> "Listening… speak when you're ready."
                             Phase.Transcribing -> "Transcribing your speech…"
@@ -683,6 +726,7 @@ private fun TranscriptBlock(call: CallState, hasRequest: Boolean) {
 private fun RequestPanel(
     request: Request,
     replying: Boolean,
+    audioPaused: Boolean,
     onReply: (Request, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -721,11 +765,12 @@ private fun RequestPanel(
     // Only the pressed control is remembered, so its spinner can show while core `replying` is true.
     var choice by remember(request.id) { mutableStateOf<String?>(null) }
 
-    // Core `replying` is the single lock: a failed or ignored submit never leaves the card stuck.
+    // Core `replying` is the only spinner lock; audioPaused also disables actions without spinning.
+    val controlsLocked = replying || audioPaused
     val pendingChoice = if (replying) choice else null
 
     fun submit(choiceKey: String, answer: String) {
-        if (replying) return
+        if (controlsLocked) return
         choice = choiceKey
         focusManager.clearFocus()
         onReply(request, answer)
@@ -779,18 +824,26 @@ private fun RequestPanel(
                     Text(request.detail, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
                 }
             }
+            if (audioPaused) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Resume audio before replying.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(16.dp))
 
             when (request.kind) {
                 RequestKind.PERMISSION -> PermissionActions(
-                    locked = replying,
+                    locked = controlsLocked,
                     pendingChoice = pendingChoice,
                     onChoose = { decision -> submit(decision, decision) },
                 )
 
                 RequestKind.QUESTION -> QuestionActions(
                     request = request,
-                    locked = replying,
+                    locked = controlsLocked,
                     pendingChoice = pendingChoice,
                     customText = customText,
                     onCustomTextChange = { customText = it },
@@ -977,6 +1030,8 @@ private fun CallDock(
     muted: Boolean,
     interruption: InterruptionDiagnostics,
     phase: Phase,
+    audioPaused: Boolean,
+    pendingStart: Boolean,
     canStopSpeaking: Boolean,
     hasSession: Boolean,
     routes: List<Route>,
@@ -1016,7 +1071,7 @@ private fun CallDock(
                         .fillMaxWidth()
                         .padding(12.dp),
                 ) {
-                    val interruptionFeedback = if (ending) {
+                    val interruptionFeedback = if (ending || audioPaused || pendingStart) {
                         null
                     } else {
                         interruptionFeedbackText(interruption, muted)
@@ -1043,8 +1098,8 @@ private fun CallDock(
                         val muteContainer = if (muted) cs.primary else cs.secondaryContainer
                         val muteContent = if (muted) cs.onPrimary else cs.onSecondaryContainer
                         Button(
-                            onClick = onToggleMute,
-                            enabled = !ending,
+                            onClick = { if (!audioPaused && !pendingStart) onToggleMute() },
+                            enabled = !ending && !audioPaused && !pendingStart,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 64.dp),
@@ -1108,7 +1163,7 @@ private fun CallDock(
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "End",
+                                text = if (pendingStart) "Cancel" else "End",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = LocalContentColor.current,
                                 maxLines = 1,
@@ -1125,14 +1180,14 @@ private fun CallDock(
                             text = "Stop speaking",
                             glyph = Glyph.Stop,
                             onClick = onStopSpeaking,
-                            enabled = !ending && canStopSpeaking,
+                            enabled = !ending && !pendingStart && !audioPaused && canStopSpeaking,
                             modifier = Modifier.weight(1f),
                         )
                         Box(Modifier.weight(1f)) {
                             RouteButton(
                                 routes = routes,
                                 selectedRoute = selectedRoute,
-                                enabled = !ending,
+                                enabled = !ending && !audioPaused && !pendingStart,
                                 onRoute = onRoute,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1189,6 +1244,7 @@ private fun RouteButton(
     val cs = MaterialTheme.colorScheme
     var expanded by remember { mutableStateOf(false) }
     val current = routes.firstOrNull { it.id == selectedRoute }
+    LaunchedEffect(enabled) { if (!enabled) expanded = false }
     Box(modifier) {
         OutlinedButton(
             onClick = { expanded = true },
@@ -1215,7 +1271,7 @@ private fun RouteButton(
             Spacer(Modifier.width(3.dp))
             VoxIcon(Glyph.ChevronDown, null, size = 15.dp, tint = LocalContentColor.current)
         }
-        DropdownMenu(
+        if (expanded && enabled) DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = Modifier.widthIn(min = 220.dp, max = 300.dp),
@@ -1268,7 +1324,7 @@ private fun RouteButton(
                         },
                         onClick = {
                             expanded = false
-                            if (!isCurrent) onRoute(route.id)
+                            if (!isCurrent && enabled) onRoute(route.id)
                         },
                         modifier = Modifier.semantics { selected = isCurrent },
                         leadingIcon = {

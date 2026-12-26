@@ -12,7 +12,6 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -472,7 +471,7 @@ class CallRecreationTest {
         lateinit var conversation: Conversation
         lateinit var audio: CountingAudio
         onMain {
-            vm = ViewModelProvider(activity)[VoxViewModel::class.java]
+            vm = activity.voxModel
             audio = CountingAudio(VmBridge.callAudio(vm))
             conversation = Conversation(vm.viewModelScope, remote, input, output, audio) { text -> withContext(Dispatchers.Default) { prepareSpeech(text) } }
             VmBridge.wire(vm, AppState(origin = ORIGIN, username = "opencode", language = "en-US", rate = 1f, streaming = true, naturalInterruption = naturalInterruption, saved = true, version = "2.6.7", sessions = listOf(SESSION_A, SESSION_B)), conversation)
@@ -497,7 +496,7 @@ class CallRecreationTest {
     }
     private fun currentVm(): VoxViewModel {
         var vm: VoxViewModel? = null
-        compose.activityRule.scenario.onActivity { vm = ViewModelProvider(it)[VoxViewModel::class.java] }
+        compose.activityRule.scenario.onActivity { vm = it.voxModel }
         return requireNotNull(vm)
     }
     private fun onMain(block: () -> Unit) = InstrumentationRegistry.getInstrumentation().runOnMainSync(block)
@@ -601,6 +600,11 @@ private class CountingAudio(private val delegate: CallAudio) : CallAudio by dele
     @Volatile var releases = 0
     @Volatile var owned = false
     override fun acquire(onLost: () -> Unit) { delegate.acquire(onLost); acquires += 1; owned = true }
+    override fun acquireWithPause(onLost: () -> Unit, onPause: () -> Unit) {
+        delegate.acquireWithPause(onLost, onPause)
+        acquires += 1
+        owned = true
+    }
     override fun release() { try { delegate.release() } finally { releases += 1; owned = false } }
 }
 

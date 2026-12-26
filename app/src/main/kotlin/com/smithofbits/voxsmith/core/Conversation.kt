@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -58,8 +59,74 @@ class Conversation(
             phase = Phase.Connecting,
             active = true,
             interruption = InterruptionDiagnostics(enabled = naturalInterruption),
+            audioPaused = false,
         )
         session.sessionScope.launch { runSession(session) }
+    }
+
+    fun resumeAudio() {
+        val session = current ?: return
+        val snapshot = _state.value
+        if (!snapshot.active || !session.audioPaused || session.cleaned || session.resumingAudio) return
+        session.resumingAudio = true
+        session.resumeInterrupted = false
+        val previousRoute = session.resumeRoute
+        try {
+            acquireAudio(session)
+            session.acquired = true
+            if (session.resumeInterrupted) {
+                abortResume(session)
+                return
+            }
+            if (previousRoute != null) {
+                val selected = try {
+                    audio.select(previousRoute)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!selected || session.resumeInterrupted) {
+                    session.acquired = false
+                    safely { audio.release() }
+                    failResume(session, AUDIO_ROUTE_RESUME_ERROR)
+                    return
+                }
+            }
+            if (current !== session || session.cleaned || !_state.value.active) {
+                if (session.acquired) {
+                    session.acquired = false
+                    safely { audio.release() }
+                }
+                session.resumingAudio = false
+                return
+            }
+            session.audioPaused = false
+            session.resumeRoute = null
+            session.resumingAudio = false
+            session.resumeInterrupted = false
+            _state.update { state ->
+                if (!state.active) state else state.copy(
+                    phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                    audioPaused = false,
+                    error = null,
+                    canStopSpeaking = false,
+                )
+            }
+            val signal = session.resumeSignal
+            session.resumeSignal = null
+            signal?.complete(Unit)
+        } catch (e: VoiceFailure) {
+            if (session.acquired) {
+                session.acquired = false
+                safely { audio.release() }
+            }
+            failResume(session, e.message ?: AUDIO_RESUME_ERROR)
+        } catch (t: Throwable) {
+            if (session.acquired) {
+                session.acquired = false
+                safely { audio.release() }
+            }
+            failResume(session, safeMessage(t, AUDIO_RESUME_ERROR))
+        }
     }
 
     fun end() {
@@ -80,7 +147,12 @@ class Conversation(
         if (!snapshot.active) return
         if (snapshot.muted) {
             val phase = if (snapshot.phase == Phase.Muted) Phase.Waiting else snapshot.phase
-            _state.value = snapshot.copy(muted = false, phase = phase, error = null)
+            _state.value = snapshot.copy(
+                muted = false,
+                phase = phase,
+                error = if (snapshot.audioPaused) snapshot.error else null,
+                muteRevision = snapshot.muteRevision + 1,
+            )
             if (session.naturalInterruption) {
                 session.muteVersion += 1
                 restoreInterruptionAfterUnmute(session)
@@ -88,7 +160,11 @@ class Conversation(
             session.unmuteSignal?.complete(Unit)
         } else {
             val phase = if (snapshot.phase == Phase.Speaking) Phase.Speaking else Phase.Muted
-            _state.value = snapshot.copy(muted = true, phase = phase)
+            _state.value = snapshot.copy(
+                muted = true,
+                phase = phase,
+                muteRevision = snapshot.muteRevision + 1,
+            )
             if (session.naturalInterruption) {
                 session.muteVersion += 1
                 suspendInterruptionForMute(session)
@@ -111,7 +187,7 @@ class Conversation(
     fun reply(request: Request, answer: String) {
         val session = current ?: return
         val snapshot = _state.value
-        if (!snapshot.active || snapshot.request != request || snapshot.replying || session.replyId != 0L) return
+        if (!snapshot.active || snapshot.audioPaused || snapshot.request != request || snapshot.replying || session.replyId != 0L) return
         val accepted = validateAnswer(request, answer) ?: return
         val readinessPrompt = if (session.turn == null) session.queuedPrompt else null
         val replyId = nextId()
@@ -191,7 +267,7 @@ class Conversation(
         try {
             session.acquired = true
             try {
-                audio.acquire { scope.launch { if (current === session) finishError(session, "Audio focus was lost.") } }
+                acquireAudio(session)
             } catch (t: Throwable) {
                 session.acquired = false
                 throw t
@@ -215,10 +291,109 @@ class Conversation(
         }
     }
 
+    private fun acquireAudio(session: Session) {
+        val generation = ++session.audioGeneration
+        audio.acquireWithPause(
+            onLost = {
+                scope.launch {
+                    if (current === session && session.audioGeneration == generation) {
+                        finishError(session, "Audio focus was lost.")
+                    }
+                }
+            },
+            onPause = {
+                val route = audio.selected.value
+                scope.launch {
+                    if (current === session && session.audioGeneration == generation) {
+                        onAudioPaused(session, route)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun onAudioPaused(session: Session, route: Int?) {
+        if (current !== session || session.cleaned) return
+        if (session.resumingAudio) {
+            session.resumeInterrupted = true
+            return
+        }
+        val snapshot = _state.value
+        if (!snapshot.active || session.audioPaused || snapshot.phase == Phase.Ending) return
+        session.audioPaused = true
+        session.audioGeneration += 1
+        session.resumeRoute = route
+        cancelCapture(session)
+        safely { input.stop() }
+        session.readinessJob?.let { job ->
+            session.readinessCancelledForPause = true
+            job.cancel()
+        }
+        session.readinessJob = null
+        val turn = session.turn
+        if (turn != null && !turn.closed) {
+            if (!turn.speechAborted) turn.timing.fallback(PlaybackReason.STOPPED)
+            stopLocalSpeech(turn)
+            maybeCompleteTurn(turn)
+        } else {
+            detachInterruption(session, InterruptionStage.IDLE)
+        }
+        if (session.acquired) {
+            session.acquired = false
+            safely { audio.release() }
+        }
+        updateState { state ->
+            if (!state.active) state else state.copy(
+                phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                audioPaused = true,
+                canStopSpeaking = false,
+            )
+        }
+    }
+
+    private fun abortResume(session: Session) {
+        if (session.acquired) {
+            session.acquired = false
+            safely { audio.release() }
+        }
+        session.resumingAudio = false
+        session.resumeInterrupted = false
+        failResume(session, AUDIO_RESUME_ERROR)
+    }
+
+    private fun failResume(session: Session, message: String) {
+        session.resumingAudio = false
+        session.resumeInterrupted = false
+        if (current !== session || session.cleaned) return
+        updateState { state ->
+            if (!state.active) state else state.copy(
+                phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                audioPaused = true,
+                error = message.ifBlank { AUDIO_RESUME_ERROR },
+                canStopSpeaking = false,
+            )
+        }
+    }
+
+    private suspend fun awaitResume(session: Session) {
+        if (!session.audioPaused) return
+        val signal = CompletableDeferred<Unit>()
+        session.resumeSignal = signal
+        try {
+            if (session.audioPaused) signal.await()
+        } finally {
+            if (session.resumeSignal === signal) session.resumeSignal = null
+        }
+    }
+
     private suspend fun runCallLoop(session: Session) {
         var attempts = 0
         while (current === session) {
             ensureCurrent(session)
+            if (session.audioPaused) {
+                awaitResume(session)
+                continue
+            }
             if (_state.value.muted) {
                 awaitUnmute(session)
                 attempts = 0
@@ -247,7 +422,13 @@ class Conversation(
                         attempts++
                         if (attempts >= MAX_INPUT_ATTEMPTS) {
                             attempts = 0
-                            _state.value = _state.value.copy(muted = true, phase = Phase.Muted, error = NO_SPEECH_HINT)
+                            val current = _state.value
+                            _state.value = current.copy(
+                                muted = true,
+                                phase = Phase.Muted,
+                                error = NO_SPEECH_HINT,
+                                muteRevision = current.muteRevision + 1,
+                            )
                         } else pace(attempts)
                     }
                 }
@@ -264,7 +445,7 @@ class Conversation(
         session.captureSignal = signal
         val job = session.sessionScope.launch {
             updateState { it.copy(phase = Phase.Listening, error = null, canStopSpeaking = false) }
-            val outcome = if (session.captureId != captureId || _state.value.muted) {
+            val outcome = if (session.captureId != captureId || _state.value.muted || session.audioPaused) {
                 CaptureOutcome.Interrupted
             } else {
                 try {
@@ -292,7 +473,7 @@ class Conversation(
         val outcome = signal.await()
         if (session.captureSignal === signal) session.captureSignal = null
         if (session.captureJob === job) session.captureJob = null
-        val stale = session.captureId != captureId || _state.value.muted
+        val stale = session.captureId != captureId || _state.value.muted || session.audioPaused
         if (session.captureId == captureId) session.captureId = 0
         if (stale) return CaptureOutcome.Interrupted
         ensureCurrent(session)
@@ -308,9 +489,9 @@ class Conversation(
     }
 
     private fun onInputEnd(session: Session, captureId: Long) {
-        if (current !== session || session.captureId != captureId || session.cleaned) return
+        if (current !== session || session.captureId != captureId || session.cleaned || session.audioPaused) return
         val snapshot = _state.value
-        if (snapshot.active && !snapshot.muted && snapshot.phase == Phase.Listening) {
+        if (snapshot.active && !snapshot.muted && !snapshot.audioPaused && snapshot.phase == Phase.Listening) {
             _state.value = snapshot.copy(phase = Phase.Transcribing)
         }
     }
@@ -408,7 +589,7 @@ class Conversation(
     }
 
     private fun handlePreview(turn: Turn, text: String) {
-        if (!turn.session.streaming || turn.previewsBlocked) return
+        if (!turn.session.streaming || turn.previewsBlocked || turn.session.audioPaused) return
         if (text == turn.latestPreviewRaw) return
         if (text.isNotBlank()) {
             turn.timing.mark(TurnTiming.Point.FIRST_TEXT)
@@ -429,7 +610,7 @@ class Conversation(
     }
 
     private fun handleInvalidated(turn: Turn) {
-        if (!turn.session.streaming || turn.previewsBlocked) return
+        if (!turn.session.streaming || turn.previewsBlocked || turn.session.audioPaused) return
         if (turn.committedPrefix.isNotEmpty()) {
             suppressSpeech(turn)
         } else {
@@ -440,7 +621,7 @@ class Conversation(
     }
 
     private fun previewCurrent(turn: Turn, input: PreviewInput): Boolean {
-        if (!isCurrentTurn(turn.session, turn) || turn.previewsBlocked) return false
+        if (!isCurrentTurn(turn.session, turn) || turn.previewsBlocked || turn.session.audioPaused) return false
         if (input.epoch != turn.previewEpoch) return false
         val latest = turn.latestPreviewRaw ?: return false
         return latest.startsWith(input.text)
@@ -747,6 +928,8 @@ class Conversation(
         session.captureId = 0
         session.replyId = 0
         session.queuedPrompt = null
+        session.readinessJob?.cancel()
+        session.readinessJob = null
         session.turn?.let { closeTurn(it, detachListener = false) }
         session.turn = null
         if (lastTimingOwner === session) {
@@ -804,18 +987,35 @@ class Conversation(
     private suspend fun runQueuedInterruption(session: Session, prompt: QueuedPrompt) {
         ensureCurrent(session)
         if (!session.naturalInterruption || session.queuedPrompt !== prompt) return
+        if (session.audioPaused) return
+        val audioGeneration = session.audioGeneration
         val muteVersion = session.muteVersion
         val replyVersion = prompt.replyGeneration
         prompt.awaiting = true
+        session.readinessCancelledForPause = false
         try {
-            remote.awaitInterruptionReady(session.sessionId) { request ->
-                onReadinessWaiting(session, prompt, request)
+            val readiness = session.sessionScope.async {
+                remote.awaitInterruptionReady(session.sessionId) { request ->
+                    onReadinessWaiting(session, prompt, request, audioGeneration)
+                }
+            }
+            session.readinessJob = readiness
+            try {
+                readiness.await()
+            } catch (e: CancellationException) {
+                ensureCurrent(session)
+                if (session.readinessCancelledForPause) return
+                throw e
+            } finally {
+                if (session.readinessJob === readiness) session.readinessJob = null
+                session.readinessCancelledForPause = false
             }
         } finally {
             prompt.awaiting = false
         }
         ensureCurrent(session)
         if (session.queuedPrompt !== prompt) return
+        if (session.audioPaused || session.audioGeneration != audioGeneration) return
         if (_state.value.muted || session.muteVersion != muteVersion) return
         val pendingReply = session.replyJob
         if (pendingReply != null && pendingReply.isActive) {
@@ -830,22 +1030,29 @@ class Conversation(
         }
         ensureCurrent(session)
         if (session.queuedPrompt !== prompt) return
+        if (session.audioPaused || session.audioGeneration != audioGeneration) return
         if (prompt.replyGeneration != replyVersion) return
         clearWaitingRequest(session, prompt)
-        if (_state.value.muted) return
+        if (_state.value.muted || session.audioPaused || session.audioGeneration != audioGeneration) return
         session.queuedPrompt = null
         session.captureTiming = null
         markInterruptionStage(session, InterruptionStage.IDLE)
         runTurn(session, prompt.text)
     }
 
-    private fun onReadinessWaiting(session: Session, prompt: QueuedPrompt, request: Request?) {
+    private fun onReadinessWaiting(
+        session: Session,
+        prompt: QueuedPrompt,
+        request: Request?,
+        audioGeneration: Long,
+    ) {
         if (!session.naturalInterruption || current !== session || session.cleaned) return
+        if (session.audioPaused || session.audioGeneration != audioGeneration) return
         if (session.queuedPrompt !== prompt || !prompt.awaiting) return
         prompt.waitingReported = true
         prompt.waitingRequest = request
         _state.update { state ->
-            if (!state.active) state
+            if (!state.active || session.audioPaused || session.audioGeneration != audioGeneration) state
             else state.copy(
                 phase = if (state.muted) Phase.Muted else Phase.Waiting,
                 request = request,
@@ -869,11 +1076,11 @@ class Conversation(
     }
 
     private fun attachInterruption(session: Session, turn: Turn) {
-        if (!session.naturalInterruption || session.interruptionUnavailable ||
+        if (!session.naturalInterruption || session.interruptionUnavailable || session.audioPaused ||
             current !== session || session.cleaned || session.interruptionListener != null
         ) return
         val state = _state.value
-        if (!state.active || state.muted || turn.closed || turn.speechAborted || turn.speechFinished) return
+        if (!state.active || state.muted || state.audioPaused || turn.closed || turn.speechAborted || turn.speechFinished) return
         val listener = TurnInterruptionListener(turn)
         session.interruptionListener = listener
         _state.value = state.copy(
@@ -900,6 +1107,12 @@ class Conversation(
     }
 
     private fun restoreInterruptionAfterUnmute(session: Session) {
+        if (session.audioPaused) {
+            return markInterruptionStage(
+                session,
+                if (session.queuedPrompt != null) InterruptionStage.QUEUED else InterruptionStage.IDLE,
+            )
+        }
         if (session.interruptionUnavailable) return markInterruptionStage(session, InterruptionStage.UNAVAILABLE)
         if (session.queuedPrompt != null) return markInterruptionStage(session, InterruptionStage.QUEUED)
         val turn = session.turn
@@ -914,11 +1127,11 @@ class Conversation(
         val turn = listener.turn
         val session = turn.session
         if (!session.naturalInterruption || session.interruptionUnavailable ||
-            session.interruptionListener !== listener
+            session.audioPaused || session.interruptionListener !== listener
         ) return null
         if (current !== session || session.cleaned || !isCurrentTurn(session, turn)) return null
         val snapshot = _state.value
-        if (!snapshot.active || snapshot.muted || turn.speechAborted) return null
+        if (!snapshot.active || snapshot.muted || snapshot.audioPaused || turn.speechAborted) return null
         return turn
     }
 
@@ -1066,6 +1279,14 @@ class Conversation(
         var queuedPrompt: QueuedPrompt? = null
         var muteVersion = 0L
         var interruptionUnavailable = false
+        var audioPaused = false
+        var resumingAudio = false
+        var resumeInterrupted = false
+        var audioGeneration = 0L
+        var resumeRoute: Int? = null
+        var resumeSignal: CompletableDeferred<Unit>? = null
+        var readinessJob: Job? = null
+        var readinessCancelledForPause = false
     }
 
     private class Turn(
@@ -1112,5 +1333,8 @@ class Conversation(
             "Microphone permission is required for voice calls. Allow microphone access in Settings and try again."
         internal const val NO_SPEECH_HINT = "No speech detected. Unmute to try again."
         private const val REPLY_ERROR = "Couldn't send your reply. Try again."
+        private const val AUDIO_RESUME_ERROR = "Call audio couldn't resume. Try again."
+        private const val AUDIO_ROUTE_RESUME_ERROR =
+            "The previous audio device isn't available. Reconnect it, or end the call and start a new one."
     }
 }

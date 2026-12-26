@@ -1,6 +1,9 @@
 package com.smithofbits.voxsmith.voice
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -41,10 +44,13 @@ class AndroidCallAudio(context: Context) : CallAudio {
     private var acquired = false
     private var lossHandled = false
     private var onLostCallback: (() -> Unit)? = null
+    private var onPauseCallback: (() -> Unit)? = null
     private var modeOwned = false
     private var focusRequest: AudioFocusRequest? = null
     private var deviceCallback: AudioDeviceCallback? = null
     private var communicationDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+    private var modeChangedListener: AudioManager.OnModeChangedListener? = null
+    private var microphoneMuteReceiver: BroadcastReceiver? = null
     private var activeExternalDeviceId: Int? = null
 
     private val communicationAttributes: AudioAttributes = AudioAttributes.Builder()
@@ -61,6 +67,9 @@ class AndroidCallAudio(context: Context) : CallAudio {
         val acquisitionId = activeAcquisitionId
         if (manager == null || acquisitionId == 0L || focusRequest == null || !isCurrent(acquisitionId)) {
             throw VoiceFailure("Call audio is no longer active. Start the call again.")
+        }
+        if (runCatching { manager.isMicrophoneMute }.getOrDefault(true)) {
+            throw VoiceFailure(MICROPHONE_MUTED_MESSAGE)
         }
         val mode = runCatching { manager.mode }.getOrElse {
             throw VoiceFailure("Call audio couldn't check the call audio mode. Try again.")
@@ -159,6 +168,14 @@ class AndroidCallAudio(context: Context) : CallAudio {
                     (frameworkIdle && preference?.kind == AudioRouteKind.EXTERNAL)))
 
     override fun acquire(onLost: () -> Unit) {
+        acquireInternal(onLost, onLost)
+    }
+
+    override fun acquireWithPause(onLost: () -> Unit, onPause: () -> Unit) {
+        acquireInternal(onLost, onPause)
+    }
+
+    private fun acquireInternal(onLost: () -> Unit, onPause: () -> Unit) {
         if (acquired) releaseInternal()
         val manager = audioManager ?: throw VoiceFailure(
             "Call audio isn't available on this device."
@@ -171,15 +188,32 @@ class AndroidCallAudio(context: Context) : CallAudio {
         if (isTelephonyOrCallMode(mode)) {
             throw VoiceFailure("Call audio is unavailable during a phone call. End it and try again.")
         }
+        if (runCatching { manager.isMicrophoneMute }.getOrDefault(true)) {
+            throw VoiceFailure(MICROPHONE_MUTED_MESSAGE)
+        }
 
         val acquisitionId = ++nextAcquisitionId
         activeAcquisitionId = acquisitionId
         lossHandled = false
         onLostCallback = onLost
+        onPauseCallback = onPause
 
         val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-            if (focusChange != AudioManager.AUDIOFOCUS_GAIN) {
-                handleLoss(acquisitionId)
+            if (isCurrent(acquisitionId)) {
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_GAIN -> Unit
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> handlePause(acquisitionId)
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        val currentMode = runCatching { manager.mode }.getOrNull()
+                        if (currentMode != null && isTelephonyOrCallMode(currentMode)) {
+                            handlePause(acquisitionId)
+                        } else {
+                            handleLoss(acquisitionId)
+                        }
+                    }
+                    else -> handleLoss(acquisitionId)
+                }
             }
         }
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
@@ -222,6 +256,44 @@ class AndroidCallAudio(context: Context) : CallAudio {
             }
             communicationDeviceListener = listener
             manager.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
+
+            val modeListener = AudioManager.OnModeChangedListener { changedMode ->
+                if (modeChangedListener != null && isCurrent(acquisitionId) &&
+                    isTelephonyOrCallMode(changedMode)
+                ) {
+                    handlePause(acquisitionId)
+                }
+            }
+            modeChangedListener = modeListener
+            manager.addOnModeChangedListener(mainExecutor, modeListener)
+
+            val muteReceiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action != AudioManager.ACTION_MICROPHONE_MUTE_CHANGED) return
+                    if (microphoneMuteReceiver == null || !isCurrent(acquisitionId)) return
+                    // Any genuine active-call change fails closed, including unmute/privacy
+                    // toggles that isMicrophoneMute does not expose; never auto-resume.
+                    handlePause(acquisitionId)
+                }
+            }
+            microphoneMuteReceiver = muteReceiver
+            val muteFilter = IntentFilter(AudioManager.ACTION_MICROPHONE_MUTE_CHANGED)
+            appContext.registerReceiver(
+                muteReceiver,
+                muteFilter,
+                null,
+                mainHandler,
+                Context.RECEIVER_NOT_EXPORTED,
+            )
+
+            val observedMode = try {
+                manager.mode
+            } catch (e: Exception) {
+                throw VoiceFailure("Call audio couldn't start. Check audio settings and try again.")
+            }
+            if (isTelephonyOrCallMode(observedMode)) {
+                throw VoiceFailure("Call audio is unavailable during a phone call. End it and try again.")
+            }
 
             refreshRoutes()
             activeExternalDeviceId = currentExternalDeviceId(manager)
@@ -299,7 +371,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
 
     private fun releaseInternal() {
         val hadResources = acquired || focusRequest != null || deviceCallback != null ||
-            communicationDeviceListener != null || modeOwned
+            communicationDeviceListener != null || modeOwned ||
+            modeChangedListener != null || microphoneMuteReceiver != null
         // Invalidate queued callbacks before touching shared audio state.
         activeAcquisitionId = 0L
         lossHandled = true
@@ -308,6 +381,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
             selectedExternal = false
             defaultRouteResetPending = false
             activeExternalDeviceId = null
+            onLostCallback = null
+            onPauseCallback = null
             return
         }
         restoreResources(clearDevice = true)
@@ -319,8 +394,26 @@ class AndroidCallAudio(context: Context) : CallAudio {
         lossHandled = true
         val callback = onLostCallback
         onLostCallback = null
+        onPauseCallback = null
         try {
             // Let the caller stop local speech/audio while the selected route is still intact.
+            callback?.invoke()
+        } finally {
+            if (activeAcquisitionId == acquisitionId) {
+                restoreResources(clearDevice = true)
+                refreshRoutes()
+            }
+        }
+    }
+
+    private fun handlePause(acquisitionId: Long) {
+        if (!isCurrent(acquisitionId)) return
+        lossHandled = true
+        val callback = onPauseCallback
+        onLostCallback = null
+        onPauseCallback = null
+        try {
+            // Notify before dropping route/device state so callers can remember the route.
             callback?.invoke()
         } finally {
             if (activeAcquisitionId == acquisitionId) {
@@ -391,6 +484,18 @@ class AndroidCallAudio(context: Context) : CallAudio {
             runCatching { manager.removeOnCommunicationDeviceChangedListener(listener) }
         }
 
+        val modeListener = modeChangedListener
+        modeChangedListener = null
+        if (manager != null && modeListener != null) {
+            runCatching { manager.removeOnModeChangedListener(modeListener) }
+        }
+
+        val muteReceiver = microphoneMuteReceiver
+        microphoneMuteReceiver = null
+        if (muteReceiver != null) {
+            runCatching { appContext.unregisterReceiver(muteReceiver) }
+        }
+
         val request = focusRequest
         focusRequest = null
         if (manager != null && request != null) {
@@ -420,6 +525,7 @@ class AndroidCallAudio(context: Context) : CallAudio {
         selectedExternal = false
         defaultRouteResetPending = false
         onLostCallback = null
+        onPauseCallback = null
     }
 
     private fun isTelephonyOrCallMode(mode: Int): Boolean = when (mode) {
@@ -573,5 +679,10 @@ class AndroidCallAudio(context: Context) : CallAudio {
         AudioDeviceInfo.TYPE_TELEPHONY,
         AudioDeviceInfo.TYPE_UNKNOWN -> false
         else -> true
+    }
+
+    companion object {
+        private const val MICROPHONE_MUTED_MESSAGE =
+            "The microphone is muted by the system. Unmute it and try again."
     }
 }
