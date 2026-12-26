@@ -348,12 +348,15 @@ class ConversationTest {
     }
 
     @Test
-    fun silenceRetriesWithPacingThenAutoMutesAndUnmuteResumes() = runTest {
-        val f = Fixture(this)
+    fun silenceRetriesWithPacingThenAutoMutesAndUnmuteResumes() = callTest { f ->
         val conversation = f.conversation
         conversation.start("ses_1", "en-US", 1f, hasMic = true)
         advanceUntilIdle()
         assertEquals(1, f.input.captures.size)
+        val initialMicrophone = conversation.state.value.microphone
+        assertTrue(initialMicrophone.automaticMicrophoneMute)
+        assertTrue(initialMicrophone.callSoundEffects)
+        assertNull(initialMicrophone.lastFailureRecoverable)
 
         f.input.complete(0, "   ")
         runCurrent()
@@ -386,6 +389,10 @@ class ConversationTest {
         assertTrue(paused.muted)
         assertTrue(paused.active)
         assertEquals(Conversation.NO_SPEECH_HINT, paused.error)
+        assertEquals(1L, paused.muteRevision)
+        assertEquals(MicrophoneReason.AUTO_MUTED, paused.microphone.lastTransition)
+        assertEquals(2, paused.microphone.restartCount)
+        assertEquals(listOf(true, true, true), f.input.automaticMuteFlags)
         assertEquals(3, f.input.captures.size)
         assertEquals(0, f.remote.submitted.size)
         assertEquals(0, f.output.closeCalls)
@@ -400,14 +407,351 @@ class ConversationTest {
         assertFalse(conversation.state.value.muted)
         assertEquals(Phase.Waiting, conversation.state.value.phase)
         assertNull(conversation.state.value.error)
+        assertEquals(2L, conversation.state.value.muteRevision)
         runCurrent()
         assertEquals(4, f.input.captures.size)
         assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertEquals(2, conversation.state.value.microphone.restartCount)
 
         conversation.end()
         f.input.completePending()
         advanceUntilIdle()
         assertEquals(Phase.Ready, conversation.state.value.phase)
+    }
+
+    @Test
+    fun automaticMuteOffRestartsProlongedSilenceWithCappedBackoffThenSpeaksWithSoundOff() = callTest { f ->
+        f.remote.turnFactory = { flowOf(TurnUpdate.Finished("Reply")) }
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "en-US", 1f, hasMic = true,
+            automaticMicrophoneMute = false, callSoundEffects = false,
+        )
+        advanceUntilIdle()
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        val startedAt = testScheduler.currentTime
+        var restarts = 0
+        while (testScheduler.currentTime - startedAt < 600_000L) {
+            val expectedDelay = when (restarts) {
+                0 -> 500L
+                1 -> 1_000L
+                else -> 2_000L
+            }
+            completeBlank(f, conversation)
+            assertEquals(MicrophoneReason.SILENCE, conversation.state.value.microphone.lastTransition)
+            awaitRestart(f, conversation, expectedDelay)
+            restarts++
+            assertEquals(restarts, conversation.state.value.microphone.restartCount)
+            assertEquals(MicrophoneReason.RETRY, conversation.state.value.microphone.lastTransition)
+        }
+        assertTrue(testScheduler.currentTime - startedAt >= 600_000L)
+        val totalRestarts = restarts
+        assertEquals(totalRestarts, conversation.state.value.microphone.restartCount)
+        assertEquals(totalRestarts + 1, f.input.captures.size)
+        assertFalse(conversation.state.value.muted)
+        assertNull(conversation.state.value.error)
+        assertEquals(0, f.remote.submitted.size)
+        assertTrue(conversation.state.value.transcript.isEmpty())
+
+        f.input.complete(f.input.captures.lastIndex, "  Hello  ")
+        advanceUntilIdle()
+        assertEquals(1, f.remote.submitted.size)
+        assertEquals("Hello", f.remote.submitted.single().text)
+        assertEquals(
+            listOf(Line(true, "Hello"), Line(false, "Reply")),
+            conversation.state.value.transcript,
+        )
+        assertEquals(listOf("speech:Reply"), f.output.spoken)
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertEquals(totalRestarts, conversation.state.value.microphone.restartCount)
+        assertFalse(conversation.state.value.microphone.automaticMicrophoneMute)
+        assertFalse(conversation.state.value.microphone.callSoundEffects)
+        assertEquals(totalRestarts + 2, f.input.captures.size)
+        assertEquals(f.input.captures.size, f.input.automaticMuteFlags.size)
+        assertTrue(f.input.automaticMuteFlags.all { !it })
+    }
+
+    @Test
+    fun manualMuteDuringBackoffStaysUntilUnmutedAndReentryOrTurnAreNotRestarts() = callTest { f ->
+        f.remote.turnFactory = { flowOf(TurnUpdate.Finished("Reply")) }
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "en-US", 1f, hasMic = true,
+            automaticMicrophoneMute = false,
+        )
+        advanceUntilIdle()
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, Conversation.RETRY_BASE_DELAY_MS)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        completeBlank(f, conversation)
+        conversation.toggleMute()
+        val muted = conversation.state.value
+        assertTrue(muted.muted)
+        assertEquals(Phase.Muted, muted.phase)
+        assertEquals(1L, muted.muteRevision)
+        assertEquals(MicrophoneReason.USER_MUTED, muted.microphone.lastTransition)
+        assertEquals(1, muted.microphone.restartCount)
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, f.input.captures.size)
+        assertTrue(conversation.state.value.muted)
+        assertEquals(1L, conversation.state.value.muteRevision)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        assertEquals(0, f.remote.submitted.size)
+
+        conversation.toggleMute()
+        assertFalse(conversation.state.value.muted)
+        assertEquals(2L, conversation.state.value.muteRevision)
+        runCurrent()
+        assertEquals(3, f.input.captures.size)
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+
+        f.input.complete(f.input.captures.lastIndex, "Hello")
+        advanceUntilIdle()
+        assertEquals(1, f.remote.submitted.size)
+        assertEquals(
+            listOf(Line(true, "Hello"), Line(false, "Reply")),
+            conversation.state.value.transcript,
+        )
+        assertEquals(4, f.input.captures.size)
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, 500L)
+        assertEquals(2, conversation.state.value.microphone.restartCount)
+    }
+
+    @Test
+    fun endDuringPendingSilenceRestartCancelsRestartAndCleansUp() = callTest { f ->
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "en-US", 1f, hasMic = true,
+            automaticMicrophoneMute = false,
+        )
+        advanceUntilIdle()
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, Conversation.RETRY_BASE_DELAY_MS)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        completeBlank(f, conversation)
+        assertEquals(MicrophoneReason.SILENCE, conversation.state.value.microphone.lastTransition)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        conversation.end()
+        assertEquals(Phase.Ending, conversation.state.value.phase)
+        assertFalse(conversation.state.value.active)
+        assertEquals(
+            listOf(1, 1, 1, 1),
+            listOf(f.input.stopCalls, f.output.stopCalls, f.output.closeCalls, f.audio.releaseCalls),
+        )
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(Phase.Ready, conversation.state.value.phase)
+        assertFalse(conversation.state.value.active)
+        assertEquals(2, f.input.captures.size)
+        assertEquals(0, f.remote.submitted.size)
+        assertEquals(1, f.audio.releaseCalls)
+        assertEquals(1, f.output.closeCalls)
+        assertEquals(0, conversation.state.value.microphone.restartCount)
+    }
+
+    @Test
+    fun audioPauseDuringPendingSilenceRestartRequiresResumeAndIsNotRestart() = callTest { f ->
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "en-US", 1f, hasMic = true,
+            automaticMicrophoneMute = false,
+        )
+        advanceUntilIdle()
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, Conversation.RETRY_BASE_DELAY_MS)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        completeBlank(f, conversation)
+        f.audio.pause()
+        runCurrent()
+        val paused = conversation.state.value
+        assertTrue(paused.active)
+        assertTrue(paused.audioPaused)
+        assertEquals(Phase.Waiting, paused.phase)
+        assertEquals(1, f.audio.releaseCalls)
+        assertEquals(1, f.input.stopCalls)
+        assertEquals(MicrophoneReason.AUDIO_PAUSED, paused.microphone.lastTransition)
+        assertEquals(1, paused.microphone.restartCount)
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(2, f.input.captures.size)
+        assertTrue(conversation.state.value.audioPaused)
+        assertEquals(MicrophoneReason.AUDIO_PAUSED, conversation.state.value.microphone.lastTransition)
+        conversation.resumeAudio()
+        runCurrent()
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertFalse(conversation.state.value.audioPaused)
+        assertEquals(3, f.input.captures.size)
+        assertEquals(2, f.audio.acquireCalls)
+        assertEquals(1, f.audio.releaseCalls)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+    }
+
+    @Test
+    fun terminalVoiceFailureEndsImmediatelyWithSnapshotDiagnostics() = callTest { f ->
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "el-GR", 1f, hasMic = true,
+            automaticMicrophoneMute = false, callSoundEffects = false,
+        )
+        advanceUntilIdle()
+        f.input.fail(
+            0,
+            VoiceFailure(
+                "On-device speech recognition for Greek isn't installed.",
+                recoverable = false,
+            ),
+        )
+        runCurrent()
+        val failed = conversation.state.value
+        assertEquals(Phase.Error, failed.phase)
+        assertFalse(failed.active)
+        assertEquals("On-device speech recognition for Greek isn't installed.", failed.error)
+        assertEquals(1, f.input.captures.size)
+        assertEquals(0, f.remote.submitted.size)
+        assertEquals(
+            listOf(1, 1, 1, 1),
+            listOf(f.input.stopCalls, f.output.stopCalls, f.output.closeCalls, f.audio.releaseCalls),
+        )
+        assertEquals(0, failed.microphone.restartCount)
+        assertEquals(false, failed.microphone.lastFailureRecoverable)
+        assertEquals(MicrophoneReason.FAILURE, failed.microphone.lastTransition)
+        assertFalse(failed.microphone.automaticMicrophoneMute)
+        assertFalse(failed.microphone.callSoundEffects)
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(Phase.Error, conversation.state.value.phase)
+        assertEquals(1, f.input.captures.size)
+    }
+
+    @Test
+    fun recoverableVoiceFailureRetriesWithBackoffThenSpeaksNormally() = callTest { f ->
+        f.remote.turnFactory = { flowOf(TurnUpdate.Finished("Reply")) }
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "en-US", 1f, hasMic = true,
+            automaticMicrophoneMute = false,
+        )
+        advanceUntilIdle()
+        f.input.fail(
+            0,
+            VoiceFailure("Speech recognition is busy. Wait a moment and try again.", recoverable = true),
+        )
+        runCurrent()
+        val failedOnce = conversation.state.value
+        assertTrue(failedOnce.active)
+        assertEquals(Phase.Waiting, failedOnce.phase)
+        assertNull(failedOnce.error)
+        assertEquals(true, failedOnce.microphone.lastFailureRecoverable)
+        assertEquals(0, failedOnce.microphone.restartCount)
+        assertEquals(0, f.remote.submitted.size)
+        awaitRestart(f, conversation, 500L)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        f.input.complete(1, "Hello")
+        advanceUntilIdle()
+        assertEquals(1, f.remote.submitted.size)
+        assertEquals("Hello", f.remote.submitted.single().text)
+        assertEquals(
+            listOf(Line(true, "Hello"), Line(false, "Reply")),
+            conversation.state.value.transcript,
+        )
+        assertEquals(listOf("speech:Reply"), f.output.spoken)
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertNull(conversation.state.value.error)
+        assertEquals(true, conversation.state.value.microphone.lastFailureRecoverable)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        assertEquals(3, f.input.captures.size)
+    }
+
+    @Test
+    fun recoverableVoiceFailureEndsAfterThreeAttemptsWithBackoff() = callTest { f ->
+        val conversation = f.conversation
+        conversation.start(
+            "ses_1", "en-US", 1f, hasMic = true,
+            automaticMicrophoneMute = false,
+        )
+        advanceUntilIdle()
+        val failure = VoiceFailure("Speech recognition is busy. Wait a moment and try again.", recoverable = true)
+        f.input.fail(0, failure)
+        runCurrent()
+        assertEquals(Phase.Waiting, conversation.state.value.phase)
+        assertEquals(true, conversation.state.value.microphone.lastFailureRecoverable)
+        assertEquals(0, conversation.state.value.microphone.restartCount)
+        awaitRestart(f, conversation, 500L)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        f.input.fail(1, failure)
+        runCurrent()
+        assertEquals(Phase.Waiting, conversation.state.value.phase)
+        assertEquals(true, conversation.state.value.microphone.lastFailureRecoverable)
+        assertEquals(1, conversation.state.value.microphone.restartCount)
+        awaitRestart(f, conversation, 1_000L)
+        assertEquals(2, conversation.state.value.microphone.restartCount)
+        f.input.fail(2, failure)
+        runCurrent()
+        val failed = conversation.state.value
+        assertEquals(Phase.Error, failed.phase)
+        assertFalse(failed.active)
+        assertEquals(failure.message, failed.error)
+        assertEquals(3, f.input.captures.size)
+        assertEquals(0, f.remote.submitted.size)
+        assertEquals(
+            listOf(1, 1, 1, 1),
+            listOf(f.input.stopCalls, f.output.stopCalls, f.output.closeCalls, f.audio.releaseCalls),
+        )
+        assertEquals(2, failed.microphone.restartCount)
+        assertEquals(true, failed.microphone.lastFailureRecoverable)
+        assertEquals(MicrophoneReason.FAILURE, failed.microphone.lastTransition)
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(Phase.Error, conversation.state.value.phase)
+        assertEquals(3, f.input.captures.size)
+    }
+
+    @Test
+    fun mixedBlankAndFailureSequencesResetStreaksSeparatelyWithCumulativeRestarts() = callTest { f ->
+        f.remote.turnFactory = { flowOf(TurnUpdate.Finished("Reply")) }
+        val conversation = f.conversation
+        val failure = VoiceFailure("Synthetic transient failure.", recoverable = true)
+        conversation.start("ses_1", "en-US", 1f, hasMic = true)
+        advanceUntilIdle()
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, 500L)
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, 1_000L)
+        f.input.fail(f.input.captures.lastIndex, failure)
+        runCurrent()
+        assertEquals(Phase.Waiting, conversation.state.value.phase)
+        assertEquals(true, conversation.state.value.microphone.lastFailureRecoverable)
+        awaitRestart(f, conversation, 500L)
+        completeBlank(f, conversation)
+        awaitRestart(f, conversation, 500L)
+        assertFalse(conversation.state.value.muted)
+        assertNull(conversation.state.value.error)
+        assertEquals(4, conversation.state.value.microphone.restartCount)
+
+        f.input.fail(f.input.captures.lastIndex, failure)
+        runCurrent()
+        awaitRestart(f, conversation, 500L)
+        f.input.fail(f.input.captures.lastIndex, failure)
+        runCurrent()
+        awaitRestart(f, conversation, 1_000L)
+        f.input.complete(f.input.captures.lastIndex, "Hello")
+        advanceUntilIdle()
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+        assertTrue(conversation.state.value.active)
+        assertNull(conversation.state.value.error)
+        assertEquals(
+            listOf(Line(true, "Hello"), Line(false, "Reply")),
+            conversation.state.value.transcript,
+        )
+        assertEquals(1, f.remote.submitted.size)
+        assertEquals(6, conversation.state.value.microphone.restartCount)
+        assertEquals(true, conversation.state.value.microphone.lastFailureRecoverable)
     }
 
     @Test
@@ -1180,6 +1524,42 @@ class ConversationTest {
         f.input.completePending()
         advanceUntilIdle()
     }
+    private fun callTest(block: suspend TestScope.(Fixture) -> Unit) = runTest {
+        val f = Fixture(this)
+        try {
+            block(f)
+        } finally {
+            f.conversation.end()
+            f.input.completePending()
+            advanceUntilIdle()
+        }
+    }
+
+    private fun TestScope.completeBlank(f: Fixture, conversation: Conversation) {
+        f.input.complete(f.input.captures.lastIndex, "   ")
+        runCurrent()
+        val state = conversation.state.value
+        assertEquals(Phase.Waiting, state.phase)
+        assertTrue(state.active)
+        assertFalse(state.muted)
+        assertNull(state.error)
+    }
+
+    private fun TestScope.awaitRestart(
+        f: Fixture,
+        conversation: Conversation,
+        delayMs: Long,
+    ) {
+        val before = f.input.captures.size
+        advanceTimeBy(delayMs - 1)
+        runCurrent()
+        assertEquals(before, f.input.captures.size)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(before + 1, f.input.captures.size)
+        assertEquals(Phase.Listening, conversation.state.value.phase)
+    }
+
     private fun assertMsgId(promptId: String) {
         assertTrue(promptId.startsWith("msg_"))
         val raw = promptId.removePrefix("msg_")
@@ -1210,7 +1590,17 @@ class ConversationTest {
         }
 
         val captures = mutableListOf<Capture>()
+        val automaticMuteFlags = mutableListOf<Boolean>()
         var stopCalls = 0
+
+        override suspend fun listen(
+            language: String,
+            automaticMicrophoneMute: Boolean,
+            onEnd: () -> Unit,
+        ): String {
+            automaticMuteFlags += automaticMicrophoneMute
+            return listen(language, onEnd)
+        }
 
         override suspend fun listen(language: String, onEnd: () -> Unit): String {
             val capture = Capture(language)
@@ -1357,12 +1747,18 @@ class ConversationTest {
         override val selected: StateFlow<Int?> = mutableSelected
 
         private var onLost: (() -> Unit)? = null
+        private var onPause: (() -> Unit)? = null
         var acquireCalls = 0
         var releaseCalls = 0
 
         override fun acquire(onLost: () -> Unit) {
+            acquireWithPause(onLost, onLost)
+        }
+
+        override fun acquireWithPause(onLost: () -> Unit, onPause: () -> Unit) {
             acquireCalls++
             this.onLost = onLost
+            this.onPause = onPause
         }
 
         override fun select(id: Int?): Boolean {
@@ -1373,10 +1769,15 @@ class ConversationTest {
         override fun release() {
             releaseCalls++
             onLost = null
+            onPause = null
         }
 
         fun loseFocus() {
             onLost?.invoke()
+        }
+
+        fun pause() {
+            onPause?.invoke()
         }
     }
 

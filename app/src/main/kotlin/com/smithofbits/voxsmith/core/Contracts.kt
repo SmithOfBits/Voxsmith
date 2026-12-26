@@ -5,6 +5,11 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface VoiceInput {
     suspend fun listen(language: String, onEnd: () -> Unit): String
+    suspend fun listen(
+        language: String,
+        automaticMicrophoneMute: Boolean,
+        onEnd: () -> Unit,
+    ): String = listen(language, onEnd)
     fun stop()
 }
 
@@ -51,7 +56,7 @@ interface CallAudio {
 }
 
 /** The message is safe to show to the user. */
-class VoiceFailure(message: String) : Exception(message)
+class VoiceFailure(message: String, val recoverable: Boolean = false) : Exception(message)
 
 interface RemoteSession {
     suspend fun check(sessionId: String)
@@ -94,6 +99,32 @@ data class Line(val user: Boolean, val text: String)
 
 enum class Phase { Ready, Connecting, Listening, Transcribing, Waiting, Speaking, Muted, Reconnecting, Error, Ending }
 
+enum class MicrophoneReason {
+    IDLE,
+    CALL_START,
+    LISTENING,
+    SPEECH_ENDED,
+    PROCESSING,
+    PLAYBACK,
+    SILENCE,
+    AUTO_MUTED,
+    USER_MUTED,
+    USER_UNMUTED,
+    RETRY,
+    AUDIO_PAUSED,
+    AUDIO_RESUMED,
+    FAILURE,
+    MONITORING,
+}
+
+data class MicrophoneDiagnostics(
+    val automaticMicrophoneMute: Boolean = true,
+    val callSoundEffects: Boolean = true,
+    val lastTransition: MicrophoneReason = MicrophoneReason.IDLE,
+    val restartCount: Int = 0,
+    val lastFailureRecoverable: Boolean? = null,
+)
+
 data class CallState(
     val phase: Phase = Phase.Ready,
     val muted: Boolean = false,
@@ -107,4 +138,5 @@ data class CallState(
     val interruption: InterruptionDiagnostics = InterruptionDiagnostics(),
     val audioPaused: Boolean = false,
     val muteRevision: Long = 0L,
+    val microphone: MicrophoneDiagnostics = MicrophoneDiagnostics(),
 )

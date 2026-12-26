@@ -43,6 +43,8 @@ internal object VoiceInputSupport {
     const val PERMISSION_MESSAGE =
         "Microphone permission is required for voice input. " +
             "Allow microphone access in Settings and try again."
+    const val MICROPHONE_MUTED_MESSAGE =
+        "The microphone is muted by the system. Unmute it and try again."
 
     fun canonicalLanguage(language: String): String =
         VoicePolicy.supportedLanguage(language) ?: throw VoiceFailure(LANGUAGE_UNSUPPORTED_MESSAGE)
@@ -128,6 +130,13 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
     private var active: ListenOperation? = null
 
     override suspend fun listen(language: String, onEnd: () -> Unit): String =
+        listen(language, RecognitionPolicy.LEGACY_AUTOMATIC_MICROPHONE_MUTE, onEnd)
+
+    override suspend fun listen(
+        language: String,
+        automaticMicrophoneMute: Boolean,
+        onEnd: () -> Unit,
+    ): String =
         withContext(Dispatchers.Main.immediate) {
             val canonical = VoiceInputSupport.canonicalLanguage(language)
 
@@ -135,9 +144,15 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
             if (!VoiceInputSupport.isOnDeviceAvailable(appContext)) {
                 throw VoiceFailure(VoiceInputSupport.ON_DEVICE_UNAVAILABLE_MESSAGE)
             }
+            throwUnlessMicrophoneAllowed()
 
             suspendCancellableCoroutine<String> { continuation ->
-                val operation = ListenOperation(canonical, onEnd, continuation)
+                val operation = ListenOperation(
+                    canonical,
+                    automaticMicrophoneMute,
+                    onEnd,
+                    continuation,
+                )
                 active = operation
                 continuation.invokeOnCancellation {
                     onMain { finish(operation, Finish.Cancelled) }
@@ -166,11 +181,13 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
                     recognizer.setRecognitionListener(recognitionListenerFor(operation))
                     val intent = VoiceInputSupport.baseRecognitionIntent(canonical)
                     operation.intent = intent
-                    scheduleTimeout(
-                        operation,
-                        VoicePolicy.SUPPORT_CHECK_TIMEOUT_MS,
-                        VoiceInputSupport.SUPPORT_TIMEOUT_MESSAGE
-                    )
+                    scheduleTimeout(operation, VoicePolicy.SUPPORT_CHECK_TIMEOUT_MS) {
+                        fail(
+                            operation,
+                            VoiceInputSupport.SUPPORT_TIMEOUT_MESSAGE,
+                            recoverable = true,
+                        )
+                    }
                     recognizer.checkRecognitionSupport(
                         intent,
                         mainExecutor,
@@ -219,7 +236,14 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
             return
         }
 
+        val gateFailure = gateFailureMessage(microphoneGate())
+        if (gateFailure != null) {
+            fail(operation, gateFailure)
+            return
+        }
+
         clearTimeout(operation)
+        operation.startRequested = true
         try {
             recognizer.startListening(intent)
         } catch (e: SecurityException) {
@@ -231,24 +255,52 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
         }
 
         if (isCurrent(operation)) {
-            scheduleTimeout(
-                operation,
-                VoicePolicy.CAPTURE_TIMEOUT_MS,
-                VoiceInputSupport.CAPTURE_TIMEOUT_MESSAGE
-            )
+            scheduleTimeout(operation, VoicePolicy.CAPTURE_TIMEOUT_MS) {
+                handleCaptureTimeout(operation)
+            }
         }
     }
 
     private fun handleSupportError(operation: ListenOperation, error: Int) {
         if (!isCurrent(operation) || operation.supportChecked) return
         operation.supportChecked = true
-        fail(operation, VoiceInputSupport.supportErrorMessage(error))
+        val recoverable = RecognitionPolicy.supportErrorAction(error) ==
+            RecognitionPolicy.ErrorAction.RECOVERABLE_FAILURE
+        fail(operation, VoiceInputSupport.supportErrorMessage(error), recoverable)
+    }
+
+    private fun handleCaptureTimeout(operation: ListenOperation) {
+        val action = RecognitionPolicy.captureTimeoutAction(
+            automaticMicrophoneMute = operation.automaticMicrophoneMute,
+            readyForSpeech = operation.readyForSpeech,
+            speechBegan = operation.speechBegan,
+            speechEnded = operation.ended,
+            gate = microphoneGate(),
+        )
+        when (action) {
+            RecognitionPolicy.TimeoutAction.SILENCE ->
+                finish(operation, Finish.Result(""))
+            RecognitionPolicy.TimeoutAction.RECOVERABLE_FAILURE ->
+                fail(operation, VoiceInputSupport.CAPTURE_TIMEOUT_MESSAGE, recoverable = true)
+            RecognitionPolicy.TimeoutAction.PERMISSION_FAILURE ->
+                fail(operation, VoiceInputSupport.PERMISSION_MESSAGE)
+            RecognitionPolicy.TimeoutAction.MICROPHONE_MUTED_FAILURE ->
+                fail(operation, VoiceInputSupport.MICROPHONE_MUTED_MESSAGE)
+        }
     }
 
     private fun recognitionListenerFor(operation: ListenOperation): RecognitionListener =
         object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) = Unit
-            override fun onBeginningOfSpeech() = Unit
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (isCurrent(operation) && operation.startRequested) {
+                    operation.readyForSpeech = true
+                }
+            }
+
+            override fun onBeginningOfSpeech() {
+                if (isCurrent(operation)) operation.speechBegan = true
+            }
+
             override fun onRmsChanged(rmsdB: Float) = Unit
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onPartialResults(partialResults: Bundle?) = Unit
@@ -272,17 +324,27 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
 
             override fun onError(error: Int) {
                 if (!isCurrent(operation)) return
-                when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                when (RecognitionPolicy.recognitionErrorAction(error)) {
+                    RecognitionPolicy.ErrorAction.SILENCE ->
                         finish(operation, Finish.Result(""))
-                    else -> fail(operation, VoiceInputSupport.recognitionErrorMessage(error))
+                    RecognitionPolicy.ErrorAction.RECOVERABLE_FAILURE ->
+                        fail(
+                            operation,
+                            VoiceInputSupport.recognitionErrorMessage(error),
+                            recoverable = true,
+                        )
+                    RecognitionPolicy.ErrorAction.PERMANENT_FAILURE ->
+                        fail(operation, VoiceInputSupport.recognitionErrorMessage(error))
                 }
             }
         }
 
-    private fun fail(operation: ListenOperation, message: String) {
-        finish(operation, Finish.Error(VoiceFailure(message)))
+    private fun fail(
+        operation: ListenOperation,
+        message: String,
+        recoverable: Boolean = false,
+    ) {
+        finish(operation, Finish.Error(VoiceFailure(message, recoverable)))
     }
 
     private fun finish(operation: ListenOperation, outcome: Finish) {
@@ -310,10 +372,10 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
     private fun isCurrent(operation: ListenOperation): Boolean =
         active === operation && !operation.finished && operation.continuation.isActive
 
-    private fun scheduleTimeout(operation: ListenOperation, delayMs: Long, message: String) {
+    private fun scheduleTimeout(operation: ListenOperation, delayMs: Long, onTimeout: () -> Unit) {
         clearTimeout(operation)
         val runnable = Runnable {
-            if (isCurrent(operation)) fail(operation, message)
+            if (isCurrent(operation)) onTimeout()
         }
         operation.timeout = runnable
         mainHandler.postDelayed(runnable, delayMs)
@@ -323,6 +385,26 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
         operation.timeout?.let { mainHandler.removeCallbacks(it) }
         operation.timeout = null
     }
+
+    private fun throwUnlessMicrophoneAllowed() {
+        val failure = gateFailureMessage(microphoneGate())
+        if (failure != null) throw VoiceFailure(failure)
+    }
+
+    private fun gateFailureMessage(gate: RecognitionPolicy.MicrophoneGate): String? = when (gate) {
+        RecognitionPolicy.MicrophoneGate.ALLOWED -> null
+        RecognitionPolicy.MicrophoneGate.PERMISSION_DENIED ->
+            VoiceInputSupport.PERMISSION_MESSAGE
+        RecognitionPolicy.MicrophoneGate.MICROPHONE_MUTED ->
+            VoiceInputSupport.MICROPHONE_MUTED_MESSAGE
+    }
+
+    private fun microphoneGate(): RecognitionPolicy.MicrophoneGate =
+        RecognitionPolicy.microphoneGate(
+            hasPermission = MicrophoneAccess.hasRecordAudioPermission(appContext),
+            hasAppOp = MicrophoneAccess.hasRecordAudioAppOp(appContext),
+            microphoneMuted = MicrophoneAccess.isMicrophoneGloballyMuted(appContext),
+        )
 
     private fun onMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
@@ -336,12 +418,16 @@ class AndroidVoiceInput(context: Context) : VoiceInput {
 
     private class ListenOperation(
         val language: String,
+        val automaticMicrophoneMute: Boolean,
         val onEnd: () -> Unit,
         val continuation: CancellableContinuation<String>,
     ) {
         var recognizer: SpeechRecognizer? = null
         var intent: Intent? = null
         var timeout: Runnable? = null
+        var readyForSpeech = false
+        var speechBegan = false
+        var startRequested = false
         var ended = false
         var finished = false
         var supportChecked = false

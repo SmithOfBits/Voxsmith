@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 
 /**
@@ -48,18 +49,43 @@ class Conversation(
     private var current: Session? = null
     private var sequence = 0L
 
-    fun start(sessionId: String, language: String, rate: Float, hasMic: Boolean, streaming: Boolean = false, naturalInterruption: Boolean = false) {
+    fun start(
+        sessionId: String,
+        language: String,
+        rate: Float,
+        hasMic: Boolean,
+        streaming: Boolean = false,
+        naturalInterruption: Boolean = false,
+        automaticMicrophoneMute: Boolean = true,
+        callSoundEffects: Boolean = true,
+    ) {
         if (current != null) return
-        if (!hasMic) { _state.value = CallState(phase = Phase.Error, error = MICROPHONE_REQUIRED); return }
+        if (!hasMic) {
+            _state.value = CallState(phase = Phase.Error, error = MICROPHONE_REQUIRED)
+            return
+        }
         lastTiming = null
         lastTimingOwner = null
-        val session = Session(sessionId, language, rate, streaming, naturalInterruption, scope.coroutineContext)
+        val session = Session(
+            sessionId,
+            language,
+            rate,
+            streaming,
+            naturalInterruption,
+            automaticMicrophoneMute,
+            scope.coroutineContext,
+        )
         current = session
         _state.value = CallState(
             phase = Phase.Connecting,
             active = true,
             interruption = InterruptionDiagnostics(enabled = naturalInterruption),
             audioPaused = false,
+            microphone = MicrophoneDiagnostics(
+                automaticMicrophoneMute = automaticMicrophoneMute,
+                callSoundEffects = callSoundEffects,
+                lastTransition = MicrophoneReason.CALL_START,
+            ),
         )
         session.sessionScope.launch { runSession(session) }
     }
@@ -109,8 +135,12 @@ class Conversation(
                     audioPaused = false,
                     error = null,
                     canStopSpeaking = false,
+                    microphone = state.microphone.copy(
+                        lastTransition = MicrophoneReason.AUDIO_RESUMED,
+                    ),
                 )
             }
+            clearRetryCounters(session)
             val signal = session.resumeSignal
             session.resumeSignal = null
             signal?.complete(Unit)
@@ -152,11 +182,15 @@ class Conversation(
                 phase = phase,
                 error = if (snapshot.audioPaused) snapshot.error else null,
                 muteRevision = snapshot.muteRevision + 1,
+                microphone = snapshot.microphone.copy(
+                    lastTransition = MicrophoneReason.USER_UNMUTED,
+                ),
             )
             if (session.naturalInterruption) {
                 session.muteVersion += 1
                 restoreInterruptionAfterUnmute(session)
             }
+            clearRetryCounters(session)
             session.unmuteSignal?.complete(Unit)
         } else {
             val phase = if (snapshot.phase == Phase.Speaking) Phase.Speaking else Phase.Muted
@@ -164,11 +198,15 @@ class Conversation(
                 muted = true,
                 phase = phase,
                 muteRevision = snapshot.muteRevision + 1,
+                microphone = snapshot.microphone.copy(
+                    lastTransition = MicrophoneReason.USER_MUTED,
+                ),
             )
             if (session.naturalInterruption) {
                 session.muteVersion += 1
                 suspendInterruptionForMute(session)
             }
+            clearRetryCounters(session)
             if (session.captureSignal != null) { cancelCapture(session); safely { input.stop() } }
         }
     }
@@ -180,7 +218,12 @@ class Conversation(
         if (!snapshot.active || !snapshot.canStopSpeaking || turn == null || !isCurrentTurn(session, turn)) return
         turn.timing.fallback(PlaybackReason.STOPPED)
         stopLocalSpeech(turn)
-        updateTurn(turn) { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, error = null) }
+        updateTurn(turn) {
+            it.copy(
+                phase = if (it.muted) Phase.Muted else Phase.Waiting,
+                error = null,
+            ).withMicrophoneReason(MicrophoneReason.PROCESSING)
+        }
         maybeCompleteTurn(turn)
     }
 
@@ -280,7 +323,7 @@ class Conversation(
             session.ready = true
             runCallLoop(session)
         } catch (e: CallFailure) {
-            finishError(session, e.message.orEmpty())
+            finishError(session, e.message.orEmpty(), e.recognitionFailure, e.recoverable)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -347,8 +390,12 @@ class Conversation(
                 phase = if (state.muted) Phase.Muted else Phase.Waiting,
                 audioPaused = true,
                 canStopSpeaking = false,
+                microphone = state.microphone.copy(
+                    lastTransition = MicrophoneReason.AUDIO_PAUSED,
+                ),
             )
         }
+        clearRetryCounters(session)
     }
 
     private fun abortResume(session: Session) {
@@ -386,50 +433,105 @@ class Conversation(
         }
     }
 
+    private fun clearRetryCounters(session: Session) {
+        session.silenceAttempts = 0
+        session.failureAttempts = 0
+        session.retryRestartPending = false
+        session.retryWake?.complete(Unit)
+        session.retryWake = null
+    }
+
+    private fun retryDelayMs(level: Int): Long =
+        RETRY_BASE_DELAY_MS shl (level - 1).coerceIn(0, 2)
+
+    private fun incrementRestartCount(count: Int): Int =
+        if (count == Int.MAX_VALUE) count else count + 1
+
+    private fun CallState.withMicrophoneReason(reason: MicrophoneReason): CallState =
+        if (muted || audioPaused) this else copy(microphone = microphone.copy(lastTransition = reason))
+
+    private fun CallState.withRecoverableFailure(): CallState =
+        if (muted || audioPaused) this else copy(microphone = microphone.copy(lastFailureRecoverable = true))
+
+    private fun captureCurrent(session: Session, captureId: Long, state: CallState): Boolean =
+        current === session &&
+            session.captureId == captureId &&
+            !session.cleaned &&
+            state.active &&
+            !state.muted &&
+            !state.audioPaused &&
+            !session.audioPaused
+
+    private suspend fun handleSilence(session: Session) {
+        session.failureAttempts = 0
+        session.silenceAttempts = (session.silenceAttempts + 1).coerceAtMost(MAX_INPUT_ATTEMPTS)
+        if (session.automaticMicrophoneMute && session.silenceAttempts >= MAX_INPUT_ATTEMPTS) {
+            updateState { state ->
+                if (!state.active) state else state.copy(
+                    muted = true,
+                    phase = Phase.Muted,
+                    error = NO_SPEECH_HINT,
+                    muteRevision = state.muteRevision + 1,
+                    microphone = state.microphone.copy(lastTransition = MicrophoneReason.AUTO_MUTED),
+                )
+            }
+            clearRetryCounters(session)
+            return
+        }
+        session.retryRestartPending = true
+        pace(session, retryDelayMs(session.silenceAttempts), MicrophoneReason.SILENCE, false)
+    }
+
+    private suspend fun handleFailure(session: Session, cause: Throwable) {
+        session.silenceAttempts = 0
+        if (cause is VoiceFailure && !cause.recoverable) {
+            throw CallFailure(
+                safeMessage(cause, "Voice input failed. Try again."),
+                recognitionFailure = true,
+                recoverable = false,
+            )
+        }
+        session.failureAttempts = (session.failureAttempts + 1).coerceAtMost(MAX_INPUT_ATTEMPTS)
+        if (session.failureAttempts >= MAX_INPUT_ATTEMPTS) {
+            throw CallFailure(
+                safeMessage(cause, "Couldn't hear you. Check your microphone and try again."),
+                recognitionFailure = true,
+                recoverable = true,
+            )
+        }
+        session.retryRestartPending = true
+        pace(session, retryDelayMs(session.failureAttempts), MicrophoneReason.RETRY, true)
+    }
+
     private suspend fun runCallLoop(session: Session) {
-        var attempts = 0
         while (current === session) {
             ensureCurrent(session)
             if (session.audioPaused) {
                 awaitResume(session)
+                clearRetryCounters(session)
                 continue
             }
             if (_state.value.muted) {
                 awaitUnmute(session)
-                attempts = 0
+                clearRetryCounters(session)
                 continue
             }
             val queued = session.queuedPrompt
             if (queued != null) {
-                attempts = 0
+                clearRetryCounters(session)
                 runQueuedInterruption(session, queued)
                 continue
             }
             when (val outcome = capture(session)) {
                 CaptureOutcome.Interrupted -> Unit
-                is CaptureOutcome.Failed -> {
-                    if (outcome.cause is VoiceFailure) throw CallFailure(safeMessage(outcome.cause, "Voice input failed. Try again."))
-                    attempts++
-                    if (attempts >= MAX_INPUT_ATTEMPTS) throw CallFailure("Couldn't hear you. Check your microphone and try again.")
-                    pace(attempts)
-                }
+                is CaptureOutcome.Failed -> handleFailure(session, outcome.cause)
                 is CaptureOutcome.Heard -> {
                     val text = outcome.text.trim()
                     if (text.isNotEmpty()) {
-                        attempts = 0
+                        clearRetryCounters(session)
                         runTurn(session, text)
                     } else {
-                        attempts++
-                        if (attempts >= MAX_INPUT_ATTEMPTS) {
-                            attempts = 0
-                            val current = _state.value
-                            _state.value = current.copy(
-                                muted = true,
-                                phase = Phase.Muted,
-                                error = NO_SPEECH_HINT,
-                                muteRevision = current.muteRevision + 1,
-                            )
-                        } else pace(attempts)
+                        handleSilence(session)
                     }
                 }
             }
@@ -444,28 +546,49 @@ class Conversation(
         val signal = CompletableDeferred<CaptureOutcome>()
         session.captureSignal = signal
         val job = session.sessionScope.launch {
-            updateState { it.copy(phase = Phase.Listening, error = null, canStopSpeaking = false) }
-            val outcome = if (session.captureId != captureId || _state.value.muted || session.audioPaused) {
-                CaptureOutcome.Interrupted
-            } else {
-                try {
-                    session.awaitingResume?.let { awaiting ->
-                        awaiting.mark(TurnTiming.Point.RESUME)
-                        if (session.awaitingResume === awaiting) session.awaitingResume = null
-                    }
-                    val text = input.listen(session.language) {
-                        timing.mark(TurnTiming.Point.END_SPEECH)
-                        scope.launch { onInputEnd(session, captureId) }
-                    }
-                    if (current === session && session.captureId == captureId && !session.cleaned) {
-                        timing.mark(TurnTiming.Point.RESULT)
-                    }
-                    CaptureOutcome.Heard(text)
-                } catch (e: CancellationException) {
-                    if (currentCoroutineContext().isActive) CaptureOutcome.Failed(e) else CaptureOutcome.Interrupted
-                } catch (t: Throwable) {
-                    CaptureOutcome.Failed(t)
+            if (!captureCurrent(session, captureId, _state.value)) {
+                signal.complete(CaptureOutcome.Interrupted)
+                return@launch
+            }
+            val isRetry = session.retryRestartPending
+            if (isRetry) session.retryRestartPending = false
+            _state.update { state ->
+                if (!captureCurrent(session, captureId, state)) {
+                    state
+                } else {
+                    state.copy(
+                        phase = Phase.Listening,
+                        error = null,
+                        canStopSpeaking = false,
+                        microphone = state.microphone.copy(
+                            lastTransition = if (isRetry) MicrophoneReason.RETRY else MicrophoneReason.LISTENING,
+                            restartCount = if (isRetry) incrementRestartCount(state.microphone.restartCount)
+                                else state.microphone.restartCount,
+                        ),
+                    )
                 }
+            }
+            if (!captureCurrent(session, captureId, _state.value)) {
+                signal.complete(CaptureOutcome.Interrupted)
+                return@launch
+            }
+            val outcome = try {
+                session.awaitingResume?.let { awaiting ->
+                    awaiting.mark(TurnTiming.Point.RESUME)
+                    if (session.awaitingResume === awaiting) session.awaitingResume = null
+                }
+                val text = input.listen(session.language, session.automaticMicrophoneMute) {
+                    timing.mark(TurnTiming.Point.END_SPEECH)
+                    scope.launch { onInputEnd(session, captureId) }
+                }
+                if (current === session && session.captureId == captureId && !session.cleaned) {
+                    timing.mark(TurnTiming.Point.RESULT)
+                }
+                CaptureOutcome.Heard(text)
+            } catch (e: CancellationException) {
+                if (currentCoroutineContext().isActive) CaptureOutcome.Failed(e) else CaptureOutcome.Interrupted
+            } catch (t: Throwable) {
+                CaptureOutcome.Failed(t)
             }
             signal.complete(outcome)
         }
@@ -473,7 +596,7 @@ class Conversation(
         val outcome = signal.await()
         if (session.captureSignal === signal) session.captureSignal = null
         if (session.captureJob === job) session.captureJob = null
-        val stale = session.captureId != captureId || _state.value.muted || session.audioPaused
+        val stale = !captureCurrent(session, captureId, _state.value)
         if (session.captureId == captureId) session.captureId = 0
         if (stale) return CaptureOutcome.Interrupted
         ensureCurrent(session)
@@ -489,10 +612,15 @@ class Conversation(
     }
 
     private fun onInputEnd(session: Session, captureId: Long) {
-        if (current !== session || session.captureId != captureId || session.cleaned || session.audioPaused) return
-        val snapshot = _state.value
-        if (snapshot.active && !snapshot.muted && !snapshot.audioPaused && snapshot.phase == Phase.Listening) {
-            _state.value = snapshot.copy(phase = Phase.Transcribing)
+        _state.update { snapshot ->
+            if (!captureCurrent(session, captureId, snapshot) || snapshot.phase != Phase.Listening) {
+                snapshot
+            } else {
+                snapshot.copy(
+                    phase = Phase.Transcribing,
+                    microphone = snapshot.microphone.copy(lastTransition = MicrophoneReason.SPEECH_ENDED),
+                )
+            }
         }
     }
 
@@ -503,9 +631,33 @@ class Conversation(
         finally { if (session.unmuteSignal === signal) session.unmuteSignal = null }
     }
 
-    private suspend fun pace(attempt: Int) {
-        updateState { it.copy(phase = if (it.muted) Phase.Muted else Phase.Waiting, error = null, canStopSpeaking = false) }
-        delay(RETRY_BASE_DELAY_MS * attempt)
+    private suspend fun pace(
+        session: Session,
+        delayMs: Long,
+        reason: MicrophoneReason,
+        recoverableFailure: Boolean,
+    ) {
+        if (current !== session || session.cleaned) return
+        updateState { state ->
+            if (!state.active) {
+                state
+            } else {
+                val updated = state.copy(
+                    phase = if (state.muted) Phase.Muted else Phase.Waiting,
+                    error = null,
+                    canStopSpeaking = false,
+                ).withMicrophoneReason(reason)
+                if (recoverableFailure) updated.withRecoverableFailure() else updated
+            }
+        }
+        if (delayMs <= 0L) return
+        val wake = CompletableDeferred<Unit>()
+        session.retryWake = wake
+        try {
+            withTimeoutOrNull(delayMs) { wake.await() }
+        } finally {
+            if (session.retryWake === wake) session.retryWake = null
+        }
     }
 
     private suspend fun runTurn(session: Session, text: String) {
@@ -523,7 +675,7 @@ class Conversation(
                 transcript = bounded(it.transcript + Line(user = true, text = text)),
                 canStopSpeaking = true,
                 diagnostics = timing.diagnostics.value,
-            )
+            ).withMicrophoneReason(MicrophoneReason.PROCESSING)
         }
         startDiagnosticsCollection(turn)
         if (session.naturalInterruption) attachInterruption(session, turn)
@@ -687,7 +839,13 @@ class Conversation(
             return
         }
         updateTurn(turn) { state ->
-            state.copy(transcript = withReply(state), phase = Phase.Speaking, request = null, replying = false, error = null)
+            state.copy(
+                transcript = withReply(state),
+                phase = Phase.Speaking,
+                request = null,
+                replying = false,
+                error = null,
+            ).withMicrophoneReason(MicrophoneReason.PLAYBACK)
         }
         launchFinalPreparation(turn, reply)
     }
@@ -761,7 +919,10 @@ class Conversation(
                 val suffix = target.substring(committed.length)
                 if (suffix.isNotBlank() || turn.terminal) {
                     turn.committedPrefix = target
-                    updateTurn(turn) { it.copy(phase = Phase.Speaking) }
+                    updateTurn(turn) { state ->
+                        state.copy(phase = Phase.Speaking)
+                            .withMicrophoneReason(MicrophoneReason.PLAYBACK)
+                    }
                     return suffix
                 }
             }
@@ -776,8 +937,14 @@ class Conversation(
 
     private fun onSpeechBusy(turn: Turn, busy: Boolean) {
         if (!isCurrentTurn(turn.session, turn) || turn.speechAborted || turn.speechFinished) return
-        if (busy) updateTurn(turn) { it.copy(phase = Phase.Speaking) }
-        else if (!turn.remoteDone) updateTurn(turn) { it.copy(phase = gapPhase(turn, it)) }
+        if (busy) {
+            updateTurn(turn) { state ->
+                state.copy(phase = Phase.Speaking)
+                    .withMicrophoneReason(MicrophoneReason.PLAYBACK)
+            }
+        } else if (!turn.remoteDone) {
+            updateTurn(turn) { it.copy(phase = gapPhase(turn, it)) }
+        }
     }
 
     private fun onSpeechStreamEnded(turn: Turn) {
@@ -915,11 +1082,30 @@ class Conversation(
         session.replyJob = null
     }
 
-    private fun finishError(session: Session, message: String) {
+    private fun finishError(
+        session: Session,
+        message: String,
+        recognitionFailure: Boolean = false,
+        failureRecoverable: Boolean? = null,
+    ) {
         if (current !== session) return
+        val previousMicrophone = _state.value.microphone
         current = null
         cleanup(session)
-        _state.value = CallState(phase = Phase.Error, error = message.ifBlank { "Something went wrong. Try again." }, active = false)
+        val microphone = if (recognitionFailure) {
+            previousMicrophone.copy(
+                lastTransition = MicrophoneReason.FAILURE,
+                lastFailureRecoverable = failureRecoverable,
+            )
+        } else {
+            MicrophoneDiagnostics()
+        }
+        _state.value = CallState(
+            phase = Phase.Error,
+            error = message.ifBlank { "Something went wrong. Try again." },
+            active = false,
+            microphone = microphone,
+        )
     }
 
     private fun cleanup(session: Session) {
@@ -950,6 +1136,13 @@ class Conversation(
 
     private fun updateState(transform: (CallState) -> CallState) {
         _state.update { if (it.active) transform(it) else it }
+    }
+
+    private fun markMicrophoneReason(session: Session, reason: MicrophoneReason) {
+        if (current !== session || session.cleaned) return
+        _state.update { state ->
+            if (!state.active) state else state.withMicrophoneReason(reason)
+        }
     }
 
     private fun waiting(state: CallState, phase: Phase = if (state.muted) Phase.Muted else Phase.Waiting) =
@@ -1138,8 +1331,20 @@ class Conversation(
     private fun onInterruptionStatus(listener: TurnInterruptionListener, reported: InterruptionStatus) {
         val turn = activeInterruptionTurn(listener) ?: return
         val session = turn.session
+        val stage = reported.stage
+        val previousStage = _state.value.interruption.status.stage
         updateInterruption(session) { diagnostics ->
             diagnostics.copy(enabled = true, status = mergeReportedStatus(diagnostics.status, reported))
+        }
+        if (stage == InterruptionStage.MONITORING) {
+            markMicrophoneReason(session, MicrophoneReason.MONITORING)
+        } else if ((previousStage == InterruptionStage.MONITORING ||
+                previousStage == InterruptionStage.VERIFYING) &&
+            (stage == InterruptionStage.UNAVAILABLE || stage == InterruptionStage.IDLE)
+        ) {
+            val reason = if (_state.value.phase == Phase.Speaking) MicrophoneReason.PLAYBACK
+            else MicrophoneReason.PROCESSING
+            markMicrophoneReason(session, reason)
         }
         if (reported.stage == InterruptionStage.UNAVAILABLE &&
             reported.fallback == InterruptionFallback.AUDIO_NOT_READ
@@ -1188,7 +1393,7 @@ class Conversation(
                     recognitionMs = recognitionMs,
                     cancellationMs = cancellationMs,
                 ),
-            )
+            ).withMicrophoneReason(MicrophoneReason.PROCESSING)
         }
         maybeCompleteTurn(turn)
         return true
@@ -1259,6 +1464,7 @@ class Conversation(
         val rate: Float,
         val streaming: Boolean,
         val naturalInterruption: Boolean,
+        val automaticMicrophoneMute: Boolean,
         parent: CoroutineContext,
     ) {
         val job = SupervisorJob(parent[Job])
@@ -1287,6 +1493,10 @@ class Conversation(
         var resumeSignal: CompletableDeferred<Unit>? = null
         var readinessJob: Job? = null
         var readinessCancelledForPause = false
+        var silenceAttempts = 0
+        var failureAttempts = 0
+        var retryRestartPending = false
+        var retryWake: CompletableDeferred<Unit>? = null
     }
 
     private class Turn(
@@ -1322,7 +1532,11 @@ class Conversation(
         data object Interrupted : CaptureOutcome
     }
 
-    private class CallFailure(message: String) : Exception(message)
+    private class CallFailure(
+        message: String,
+        val recognitionFailure: Boolean = false,
+        val recoverable: Boolean? = null,
+    ) : Exception(message)
 
     companion object {
         internal const val MAX_INPUT_ATTEMPTS = 3
