@@ -262,6 +262,89 @@ class AppStorageKeystoreTest {
     }
 
     @Test
+    fun backgroundConversationsLegacyDefaultsOffExplicitRoundTripAndReset() {
+        val sandbox = sandbox()
+        try {
+            val secret = syntheticSecret()
+            val innerAad = CredentialBinding.aad(syntheticOrigin, syntheticUsername)
+            val credentialBlob = sandbox.cipher.encrypt(secret, innerAad)
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            val enabledConfig = StoredConfig(
+                origin = syntheticOrigin,
+                username = syntheticUsername,
+                language = "en-US",
+                rate = 1f,
+                selected = syntheticSelection,
+                credential = credentialBlob,
+                streaming = false,
+                naturalInterruption = true,
+                backgroundConversations = true,
+            )
+            val legacyPlaintext = ConfigCodec.encode(enabledConfig)
+                .lines()
+                .filterNot { it.startsWith("backgroundConversations=") }
+                .joinToString("\n")
+            assertFalse(legacyPlaintext.contains("backgroundConversations="))
+            val encryptedLegacy = sandbox.cipher.encrypt(legacyPlaintext, SettingsEnvelope.aad())
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            assertTrue("Expected sandbox directory creation", sandbox.directory.mkdirs())
+            configFile(sandbox).writeBytes(encryptedLegacy)
+
+            val legacyLoaded = sandbox.storage.load()
+            assertTrue("Expected a loaded legacy config, got $legacyLoaded", legacyLoaded is ConfigLoad.Loaded)
+            val legacy = (legacyLoaded as ConfigLoad.Loaded).config
+            assertFalse("Legacy settings without the key must default off", legacy.backgroundConversations)
+            assertEquals(DEFAULT_BACKGROUND_CONVERSATIONS, legacy.backgroundConversations)
+            assertFalse("Other preferences survive legacy migration", legacy.streaming)
+            assertTrue("Other preferences survive legacy migration", legacy.naturalInterruption)
+            assertEquals(syntheticOrigin, legacy.origin)
+            assertEquals(syntheticSelection, legacy.selected)
+            assertArrayEquals(credentialBlob, legacy.credential)
+            assertEquals(secret, sandbox.cipher.decrypt(legacy.credential, innerAad))
+
+            assertTrue("Explicit backgroundConversations=true write should succeed", sandbox.storage.write(enabledConfig))
+            val onLoaded = sandbox.storage.load() as ConfigLoad.Loaded
+            assertTrue("Explicit backgroundConversations=true should round-trip", onLoaded.config.backgroundConversations)
+            assertFalse("Explicit streaming=false should survive", onLoaded.config.streaming)
+            assertTrue("Explicit naturalInterruption=true should survive", onLoaded.config.naturalInterruption)
+            assertFalse(
+                "Encrypted settings must not expose the preference key",
+                containsBytes(configFile(sandbox).readBytes(), "backgroundConversations".toByteArray(Charsets.UTF_8)),
+            )
+
+            val explicitOff = StoredConfig(
+                origin = syntheticOrigin,
+                username = syntheticUsername,
+                language = "en-US",
+                rate = 1f,
+                selected = syntheticSelection,
+                credential = credentialBlob,
+                streaming = true,
+                naturalInterruption = false,
+                backgroundConversations = false,
+            )
+            assertTrue("Explicit backgroundConversations=false write should succeed", sandbox.storage.write(explicitOff))
+            val offLoaded = sandbox.storage.load() as ConfigLoad.Loaded
+            assertFalse("Explicit backgroundConversations=false should round-trip", offLoaded.config.backgroundConversations)
+            assertTrue("Other preferences stay independent", offLoaded.config.streaming)
+            assertFalse("Other preferences stay independent", offLoaded.config.naturalInterruption)
+            assertEquals(syntheticSelection, offLoaded.config.selected)
+            assertArrayEquals(credentialBlob, offLoaded.config.credential)
+
+            assertTrue(sandbox.storage.delete())
+            assertTrue("Forget/reset should remove saved settings", sandbox.storage.load() is ConfigLoad.Missing)
+            assertTrue("Forget/reset should remove the Keystore key", sandbox.cipher.deleteKey())
+            assertNull(
+                "Old encrypted credential must be unusable after reset",
+                sandbox.cipher.decrypt(credentialBlob, innerAad),
+            )
+            assertFalse("Fresh/reset default stays off", DEFAULT_BACKGROUND_CONVERSATIONS)
+        } finally {
+            sandbox.cleanup()
+        }
+    }
+
+    @Test
     fun keystoreCipherRejectsWrongBindingTamperingAndMissingKey() {
         val sandbox = sandbox()
         try {

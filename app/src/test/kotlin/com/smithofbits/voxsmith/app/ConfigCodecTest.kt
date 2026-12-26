@@ -26,6 +26,7 @@ class ConfigCodecTest {
         selected: StoredSelection? = sampleSelection(),
         streaming: Boolean = DEFAULT_STREAMING,
         naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
+        backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
     ) = StoredConfig(
         origin = "https://vox.example.test:8443",
         username = "opencode",
@@ -35,6 +36,7 @@ class ConfigCodecTest {
         credential = sampleBlob(),
         streaming = streaming,
         naturalInterruption = naturalInterruption,
+        backgroundConversations = backgroundConversations,
     )
 
     @Test
@@ -48,6 +50,8 @@ class ConfigCodecTest {
         assertEquals(original.rate, decoded.rate, 0f)
         assertTrue("Fresh config default streaming should be on", decoded.streaming)
         assertFalse("Fresh config default natural interruption should be off", decoded.naturalInterruption)
+        assertFalse("Fresh config default background conversations should be off", decoded.backgroundConversations)
+        assertEquals(original.backgroundConversations, decoded.backgroundConversations)
         assertEquals(original.selected, decoded.selected)
         assertEquals("ses_selected", decoded.selected?.id)
         assertEquals("Synthetic session title", decoded.selected?.title)
@@ -144,6 +148,82 @@ class ConfigCodecTest {
     fun naturalInterruptionKeepsConfigFormatAndEnvelopeVersionUnchanged() {
         val encoded = ConfigCodec.encode(sampleConfig(naturalInterruption = true))
         assertTrue(encoded.lines().any { it.trim() == "format=2" })
+        assertTrue(SettingsEnvelope.aad().contentEquals("voxsmith:settings:v1".toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test
+    fun backgroundConversationsRoundTripsExplicitOnAndOffAndRemainsIndependent() {
+        val combinations = listOf(
+            Triple(false, false, false),
+            Triple(false, true, false),
+            Triple(true, false, true),
+            Triple(true, true, false),
+            Triple(false, true, true),
+        )
+        for ((streaming, natural, background) in combinations) {
+            val original = sampleConfig(
+                streaming = streaming,
+                naturalInterruption = natural,
+                backgroundConversations = background,
+            )
+            val decoded = ConfigCodec.decode(ConfigCodec.encode(original))
+            assertNotNull(decoded)
+            assertEquals("streaming must stay independent", streaming, decoded!!.streaming)
+            assertEquals("natural interruption must stay independent", natural, decoded.naturalInterruption)
+            assertEquals("background conversations must round-trip", background, decoded.backgroundConversations)
+            assertUnchangedFields(decoded)
+        }
+        val explicitOff = ConfigCodec.decode(
+            ConfigCodec.encode(
+                sampleConfig(streaming = true, naturalInterruption = true, backgroundConversations = false)
+            )
+        )
+        assertNotNull(explicitOff)
+        assertFalse("Explicit backgroundConversations=false must round-trip", explicitOff!!.backgroundConversations)
+        assertTrue("Other preferences must survive explicit off", explicitOff.streaming)
+        assertTrue("Other preferences must survive explicit off", explicitOff.naturalInterruption)
+    }
+
+    @Test
+    fun legacyConfigMissingBackgroundConversationsKeyDefaultsOff() {
+        val encoded = ConfigCodec.encode(
+            sampleConfig(
+                streaming = false,
+                naturalInterruption = true,
+                backgroundConversations = true,
+            )
+        )
+        val legacy = encoded.lines()
+            .filterNot { it.startsWith("backgroundConversations=") }
+            .joinToString("\n")
+        assertFalse(legacy.contains("backgroundConversations="))
+        val decoded = ConfigCodec.decode(legacy)
+        assertNotNull(decoded)
+        assertFalse("Legacy missing key must default off", decoded!!.backgroundConversations)
+        assertEquals(DEFAULT_BACKGROUND_CONVERSATIONS, decoded.backgroundConversations)
+        assertFalse("Other preferences must survive legacy migration", decoded.streaming)
+        assertTrue("Other preferences must survive legacy migration", decoded.naturalInterruption)
+        assertUnchangedFields(decoded)
+    }
+
+    @Test
+    fun invalidBackgroundConversationsValueFailsClosed() {
+        val valid = ConfigCodec.encode(sampleConfig(backgroundConversations = true))
+        listOf("yes", "", "TRUE", "FALSE", "1", "0").forEach { value ->
+            assertNull(
+                "Malformed backgroundConversations=$value must fail closed",
+                ConfigCodec.decode(replaceProperty(valid, "backgroundConversations", value)),
+            )
+        }
+    }
+
+    @Test
+    fun backgroundConversationsKeepsConfigFormatAndEnvelopeVersionUnchanged() {
+        val encoded = ConfigCodec.encode(
+            sampleConfig(backgroundConversations = true, naturalInterruption = true, streaming = false)
+        )
+        assertTrue(encoded.lines().any { it.trim() == "format=2" })
+        assertTrue(encoded.lines().any { it.startsWith("backgroundConversations=true") })
         assertTrue(SettingsEnvelope.aad().contentEquals("voxsmith:settings:v1".toByteArray(Charsets.UTF_8)))
     }
 

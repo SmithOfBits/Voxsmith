@@ -53,6 +53,7 @@ internal class StoredConfig(
     val credential: ByteArray,
     val streaming: Boolean = DEFAULT_STREAMING,
     val naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
+    val backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
 ) {
     override fun toString(): String = "StoredConfig(configured=true)"
 }
@@ -62,6 +63,9 @@ internal const val DEFAULT_STREAMING = true
 
 /** Optional off-by-default setting for legacy configs without a key and fresh/reset settings. */
 internal const val DEFAULT_NATURAL_INTERRUPTION = false
+
+/** Optional off-by-default background-call setting for legacy configs without a key and fresh/reset settings. */
+internal const val DEFAULT_BACKGROUND_CONVERSATIONS = false
 
 internal sealed class ConfigLoad {
     object Missing : ConfigLoad()
@@ -168,6 +172,7 @@ internal object ConfigCodec {
         properties.setProperty("rate", config.rate.toString())
         properties.setProperty("streaming", config.streaming.toString())
         properties.setProperty("naturalInterruption", config.naturalInterruption.toString())
+        properties.setProperty("backgroundConversations", config.backgroundConversations.toString())
         config.selected?.let { selected ->
             properties.setProperty("selected.id", selected.id)
             properties.setProperty("selected.title", selected.title)
@@ -215,6 +220,13 @@ internal object ConfigCodec {
             else -> return null
         }
 
+        val backgroundConversations = when (properties.getProperty("backgroundConversations")) {
+            null -> DEFAULT_BACKGROUND_CONVERSATIONS
+            "true" -> true
+            "false" -> false
+            else -> return null
+        }
+
         val hasSelected = SELECTED_KEYS.any { properties.getProperty(it) != null }
         val selected = if (hasSelected) decodeSelection(properties) ?: return null else null
 
@@ -231,6 +243,7 @@ internal object ConfigCodec {
             credential = credential,
             streaming = streaming,
             naturalInterruption = naturalInterruption,
+            backgroundConversations = backgroundConversations,
         )
     }
 

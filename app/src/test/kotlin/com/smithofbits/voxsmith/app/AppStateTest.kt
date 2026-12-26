@@ -19,6 +19,8 @@ class AppStateTest {
         assertTrue("Fresh settings default streaming on", state.streaming)
         assertFalse(DEFAULT_NATURAL_INTERRUPTION)
         assertFalse("Fresh settings default natural interruption off", state.naturalInterruption)
+        assertFalse(DEFAULT_BACKGROUND_CONVERSATIONS)
+        assertFalse("Fresh settings default background conversations off", state.backgroundConversations)
         assertFalse(state.saved)
         assertNull(state.version)
         assertFalse(state.busy)
@@ -39,6 +41,7 @@ class AppStateTest {
             origin = "https://vox.example.test",
             streaming = false,
             naturalInterruption = true,
+            backgroundConversations = true,
             saved = true,
             busy = true,
             version = "2.6.7",
@@ -53,6 +56,7 @@ class AppStateTest {
         assertEquals(1f, updated.rate, 0f)
         assertFalse(updated.streaming)
         assertTrue(updated.naturalInterruption)
+        assertTrue(updated.backgroundConversations)
         assertTrue(updated.saved)
         assertTrue(updated.busy)
         assertEquals("2.6.7", updated.version)
@@ -70,6 +74,39 @@ class AppStateTest {
         assertEquals(DEFAULT_NATURAL_INTERRUPTION, reset.naturalInterruption)
         assertFalse(reset.naturalInterruption)
         assertFalse(reset.saved)
+    }
+
+    @Test
+    fun resetStateRestoresBackgroundConversationsOffDefault() {
+        val enabled = AppState(
+            streaming = false,
+            naturalInterruption = true,
+            backgroundConversations = true,
+            saved = true,
+        )
+        assertTrue(enabled.backgroundConversations)
+        val reset = AppState()
+        assertEquals(DEFAULT_BACKGROUND_CONVERSATIONS, reset.backgroundConversations)
+        assertFalse(reset.backgroundConversations)
+        assertTrue("Reset restores streaming default on", reset.streaming)
+        assertFalse(reset.saved)
+    }
+
+    @Test
+    fun backgroundConversationsIsIndependentOfStreamingAndNaturalInterruption() {
+        val state = AppState(
+            streaming = false,
+            naturalInterruption = true,
+            backgroundConversations = true,
+        )
+        val onlyBackgroundOff = state.copy(backgroundConversations = false)
+        assertFalse(onlyBackgroundOff.backgroundConversations)
+        assertFalse("Turning background off must keep streaming", onlyBackgroundOff.streaming)
+        assertTrue("Turning background off must keep natural interruption", onlyBackgroundOff.naturalInterruption)
+        val onlyNaturalOff = state.copy(naturalInterruption = false)
+        assertFalse(onlyNaturalOff.naturalInterruption)
+        assertTrue("Turning natural interruption off must keep background", onlyNaturalOff.backgroundConversations)
+        assertFalse("Turning natural interruption off must keep streaming", onlyNaturalOff.streaming)
     }
 
     @Test

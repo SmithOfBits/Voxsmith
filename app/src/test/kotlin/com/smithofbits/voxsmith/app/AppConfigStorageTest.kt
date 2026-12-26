@@ -72,6 +72,7 @@ class AppConfigStorageTest {
                 credential = sampleBlob(1),
                 streaming = false,
                 naturalInterruption = false,
+                backgroundConversations = false,
             )
             assertTrue(storage.write(first))
             val file = File(directory, AppConfigStorage.FILE_NAME)
@@ -87,6 +88,7 @@ class AppConfigStorageTest {
             assertFalse(rawText.contains("en-US"))
             assertFalse(rawText.contains("credential="))
             assertFalse(rawText.contains("naturalInterruption"))
+            assertFalse(rawText.contains("backgroundConversations"))
 
             val loaded = storage.load()
             assertTrue(loaded is ConfigLoad.Loaded)
@@ -97,6 +99,7 @@ class AppConfigStorageTest {
             assertEquals(first.rate, stored.rate, 0f)
             assertFalse("Explicit streaming=false should persist", stored.streaming)
             assertFalse("Explicit naturalInterruption=false should persist", stored.naturalInterruption)
+            assertFalse("Explicit backgroundConversations=false should persist", stored.backgroundConversations)
             assertEquals(firstSelection, stored.selected)
             assertTrue(first.credential.contentEquals(stored.credential))
 
@@ -109,6 +112,7 @@ class AppConfigStorageTest {
                 credential = sampleBlob(2),
                 streaming = true,
                 naturalInterruption = true,
+                backgroundConversations = true,
             )
             assertTrue("Overwriting an existing config should succeed", storage.write(second))
             val secondLoaded = storage.load() as ConfigLoad.Loaded
@@ -117,6 +121,7 @@ class AppConfigStorageTest {
             assertEquals("el-GR", secondLoaded.config.language)
             assertTrue("Explicit streaming=true should persist", secondLoaded.config.streaming)
             assertTrue("Explicit naturalInterruption=true should persist", secondLoaded.config.naturalInterruption)
+            assertTrue("Explicit backgroundConversations=true should persist", secondLoaded.config.backgroundConversations)
             assertNull(secondLoaded.config.selected)
 
             val tampered = raw.copyOf()
@@ -132,6 +137,73 @@ class AppConfigStorageTest {
             assertTrue(storage.delete())
             assertTrue(storage.load() is ConfigLoad.Missing)
             assertFalse(file.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyMissingBackgroundConversationsDefaultsOffAndExplicitValuesPersist() {
+        val directory = Files.createTempDirectory("voxsmith-storage-test").toFile()
+        try {
+            val cipher = TestCipher()
+            val storage = AppConfigStorage(directory, cipher)
+            val credential = sampleBlob(4)
+            val original = StoredConfig(
+                origin = "https://synthetic.invalid",
+                username = "opencode",
+                language = "en-US",
+                rate = 1f,
+                selected = null,
+                credential = credential,
+                streaming = false,
+                naturalInterruption = true,
+                backgroundConversations = true,
+            )
+            val legacy = ConfigCodec.encode(original)
+                .lines()
+                .filterNot { it.startsWith("backgroundConversations=") }
+                .joinToString("\n")
+            assertFalse(legacy.contains("backgroundConversations="))
+            val encrypted = cipher.encrypt(legacy, SettingsEnvelope.aad())
+            directory.mkdirs()
+            val file = File(directory, AppConfigStorage.FILE_NAME)
+            file.writeBytes(encrypted)
+            val loaded = storage.load()
+            assertTrue(loaded is ConfigLoad.Loaded)
+            val legacyConfig = (loaded as ConfigLoad.Loaded).config
+            assertFalse("Legacy missing key must default off", legacyConfig.backgroundConversations)
+            assertEquals(DEFAULT_BACKGROUND_CONVERSATIONS, legacyConfig.backgroundConversations)
+            assertFalse("Other preferences survive migration", legacyConfig.streaming)
+            assertTrue("Other preferences survive migration", legacyConfig.naturalInterruption)
+            assertTrue(original.credential.contentEquals(legacyConfig.credential))
+
+            assertTrue(storage.write(original))
+            val enabled = (storage.load() as ConfigLoad.Loaded).config
+            assertTrue("Explicit backgroundConversations=true should persist", enabled.backgroundConversations)
+            assertFalse("Other preferences stay independent", enabled.streaming)
+            assertTrue("Other preferences stay independent", enabled.naturalInterruption)
+
+            val explicitOff = StoredConfig(
+                origin = original.origin,
+                username = original.username,
+                language = original.language,
+                rate = original.rate,
+                selected = original.selected,
+                credential = credential,
+                streaming = true,
+                naturalInterruption = false,
+                backgroundConversations = false,
+            )
+            assertTrue(storage.write(explicitOff))
+            val disabled = (storage.load() as ConfigLoad.Loaded).config
+            assertFalse("Explicit backgroundConversations=false should persist", disabled.backgroundConversations)
+            assertTrue("Other preferences stay independent", disabled.streaming)
+            assertFalse("Other preferences stay independent", disabled.naturalInterruption)
+
+            assertTrue(storage.delete())
+            assertTrue("Reset leaves no settings", storage.load() is ConfigLoad.Missing)
+            assertFalse(DEFAULT_BACKGROUND_CONVERSATIONS)
         } finally {
             directory.deleteRecursively()
         }
