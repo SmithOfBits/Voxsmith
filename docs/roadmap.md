@@ -1,13 +1,20 @@
 # Voxsmith Roadmap
 
-Voxsmith v0.4.0 builds on the v0.3.0 workflow: one native Android app, one explicit HTTPS OpenCode v2.6.7 origin, installed on-device/offline platform speech, text prompts, durable final replies, explicit permission/form replies, confirmed-snapshot **Streaming responses**, optional default-off **Natural interruption** on built-in earpiece/speaker routes, and optional default-off **Background conversations**. Design, protocol, privacy, and evidence boundaries live in [architecture.md](architecture.md), [protocol.md](protocol.md), and [testing.md](testing.md); this page tracks milestones. v0.4.0 automated and physical verification status is in [testing.md](testing.md#v040-verification-status).
+Voxsmith v0.4.1 builds on the v0.4.0 workflow: one native Android app, one explicit HTTPS OpenCode v2.6.7 origin, installed on-device/offline platform speech, text prompts, durable final replies, explicit permission/form replies, confirmed-snapshot **Streaming responses**, optional default-off **Natural interruption** on built-in earpiece/speaker routes, optional default-off **Background conversations**, default-on **Automatic microphone mute** (off mode uses capped retry backoff), default-on **Call sound effects**, and an extended call diagnostic dialog. Design, protocol, privacy, and evidence boundaries live in [architecture.md](architecture.md), [protocol.md](protocol.md), and [testing.md](testing.md); this page tracks milestones. v0.4.1 verification status is in [testing.md](testing.md#v041-verification-status) (automated/install recorded; physical A–F not run); v0.4.0 verification is historical only ([testing.md](testing.md#v040-verification-status)).
 
-## v0.4.0 scope
+## v0.4.1 scope
+
+- Add encrypted, independent, default-on **Automatic microphone mute** and **Call sound effects** preferences that apply to the next call, plus version 0.4.1/versionCode 5; the OpenCode v2.6.7 wire protocol is unchanged.
+- Fix silence handling in `Conversation.runCallLoop` (three consecutive blank results, not an inactivity timer): automatic mute on (default) keeps the existing three-blank auto-mute with Unmute hint and active call; off keeps the call unmuted and automatically restarts listening with capped backoff after each blank capture while the call is active. Behavior, safeguards, consecutive retry-streak bounds, and trade-offs are in [architecture.md](architecture.md#automatic-microphone-mute-call-diagnostics-and-call-sound-effects-v041-default-on).
+- Extend the existing call diagnostic dialog with fixed categories/preferences, latest reason, cumulative restart count, and last-failure recoverability in memory, and add **Call sound effects** for controllable Compose call-screen clicks with no Voxsmith earcons. Provider/Android tone limits, API references, and no-global-setting details are in [architecture.md](architecture.md#automatic-microphone-mute-call-diagnostics-and-call-sound-effects-v041-default-on).
+- Verification: v0.4.1 automated/install results are recorded in [testing.md](testing.md#v041-verification-status); **physical A–F are NOT RUN** and user acceptance is pending. Historical v0.4.0 results remain A/B user-confirmed and C–I skipped.
+
+## v0.4.0 scope (historical; partial physical verification)
 
 - Add encrypted, default-off **Background conversations**, independent of **Natural interruption** and applied to the next call: off keeps the foreground-only lifecycle; on keeps an explicitly started call running through Home/lock with continuing call behavior and ongoing notification status and **Mute**, unlock + **Unmute**, and **End** controls. Start stays visible-UI-only with microphone and notification permission; usable controls are Voxsmith policy (not a universal Android requirement) with an explicit one-call **Foreground only** fallback.
 - Run the call through one main-confined `VoxViewModel` (`VoxOwners` handle + token lease) and a nonexported `CallService` (`microphone|mediaPlayback` only, explicit `startService()` promotion); end on **End**, Android 14+ notification dismissal, Recents removal, hard loss, or system/process stop with no automatic restart. Add no phone/Telecom permissions, phone-call type, app-owned wake lock, or process-death restore.
 - Preserve existing audio/routing, streaming, speech-provider, blank-capture/auto-mute, queue, reconciliation, and retry behavior; transient audio-focus/phone-mode interruption pauses capture/monitor, stops local speech, releases audio, and requires explicit in-app **Resume audio** (hard loss or mic block can end the call). Existing details and platform limits remain in [architecture.md](architecture.md).
-- Automated and physical verification status is in [testing.md](testing.md#v040-verification-status); v0.3.0 results are historical only, with C4 and E–J skipped.
+- Verification: automated results and historical field-test status are recorded in [testing.md](testing.md#v040-verification-status); physical verification was partial (A and B user-confirmed, C–I explicitly skipped), with no full acceptance. v0.4.0 scope is retained as historical behavior superseded where noted by v0.4.1.
 
 ## v0.3.0 scope (historical; physical acceptance pending)
 
@@ -28,6 +35,7 @@ Historical v0.3.0 scope; its results in [testing.md](testing.md#v030-verificatio
 
 ## Next candidates
 
+- Pending follow-up: run physical A–F checks in [testing.md](testing.md#v041-verification-status) (automated/install verification is recorded; physical A–F not run and user acceptance pending). Historical v0.4.0 C–I reruns are separate and optional.
 - UI/accessibility polish and clearer state messaging for connecting, reconnecting, waiting, permission/form prompts, audio-route changes, and interruption fallback/unsupported states.
 - Evaluate an explicit remote interrupt action separate from End call, with clear confirmation and server-process limitations.
 - Evaluate richer permission/form support after protocol compatibility and privacy review.
@@ -45,7 +53,8 @@ Historical v0.3.0 scope; its results in [testing.md](testing.md#v030-verificatio
 - Local turn persistence and unbounded/full history pagination.
 - Bundled speech models, separate VAD, cloud speech fallback, telemetry, extra backend services, and Android versions below 13.
 - Natural interruption outside built-in earpiece/speaker routes, or model/native dependencies (WebRTC VAD/APM, Silero, ML Kit beta) beyond the evaluation table in [architecture.md](architecture.md).
-- Always-on or automatically started/restored calls, background- or notification-triggered call starts, boot/process-death resumption, phone-call/Telecom integration or phone permissions, wake locks/battery-exemption tricks, notification content such as prompts/replies/transcripts, and Android versions below 13.
+- Always-on or automatically started/restored calls, background- or notification-triggered call starts, boot/process-death resumption, phone-call/Telecom integration or phone permissions, wake locks/battery-exemption tricks, notification content such as prompts/replies/transcripts, and Android versions below 13. Automatic microphone mute retries only within an explicitly started active call and never starts or restores a call.
+- Global/system volume or sound-setting changes, accessibility-service interference, unsupported `SpeechRecognizer` extras to chase provider tones, or audio-engine replacement for v0.4.1 sound effects.
 - Streaming beyond confirmed snapshot/tool-free conditions, raw SSE delta speech, remote configuration changes, `/interrupt`, prompt POST retries or persistent queues, latency guarantees, or any affiliation with Anomaly or OpenCode.
 
 New work should update [protocol.md](protocol.md), [architecture.md](architecture.md), and [testing.md](testing.md), with independent verification before release.
