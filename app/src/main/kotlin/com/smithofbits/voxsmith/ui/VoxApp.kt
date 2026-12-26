@@ -18,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -26,7 +27,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoundEffect
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.SoundEffect
+import androidx.compose.ui.platform.SoundEffectOnInteraction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -384,6 +388,14 @@ fun VoxApp(viewModel: VoxViewModel) {
             onBackgroundConversations = { enabled ->
                 if (!callBusy) viewModel.backgroundConversations(enabled)
             },
+            automaticMicrophoneMute = state.automaticMicrophoneMute,
+            onAutomaticMicrophoneMute = { enabled ->
+                if (!callBusy) viewModel.automaticMicrophoneMute(enabled)
+            },
+            callSoundEffects = state.callSoundEffects,
+            onCallSoundEffects = { enabled ->
+                if (!callBusy) viewModel.callSoundEffects(enabled)
+            },
         )
 
         VoxScreen.Sessions -> SessionsScreen(
@@ -453,35 +465,40 @@ fun VoxApp(viewModel: VoxViewModel) {
                 if (current.active && current.audioPaused) viewModel.resumeAudio()
             },
             pendingStart = backgroundPending,
+            callSoundEffects = state.callSoundEffects,
         )
     }
 
     if (showBackgroundIssue) {
-        BackgroundCallIssueDialog(
-            issue = issueText,
-            onForegroundOnly = {
-                val targetId = viewModel.state.value.selected?.id
-                val sameTarget = targetId != null &&
-                    issueSessionId == targetId &&
-                    viewModel.backgroundIssue.value == issueText &&
-                    isCallTarget(targetId) &&
-                    permissionStage == null &&
-                    isHostStarted()
-                val hasMic = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                    PackageManager.PERMISSION_GRANTED
-                clearStartUi()
-                if (sameTarget) {
-                    micDenied = !hasMic
-                    // The view model validates microphone readiness and reports any error.
-                    viewModel.start(hasMic = hasMic, foregroundOnly = true)
-                }
-            },
-            onOpenSettings = {
-                clearStartUi()
-                openNotificationSettings()
-            },
-            onCancel = { clearStartUi() },
-        )
+        SoundEffectOnInteraction(enabled = state.callSoundEffects) {
+            val callSound = LocalSoundEffect.current
+            BackgroundCallIssueDialog(
+                issue = issueText,
+                onForegroundOnly = {
+                    val targetId = viewModel.state.value.selected?.id
+                    val sameTarget = targetId != null &&
+                        issueSessionId == targetId &&
+                        viewModel.backgroundIssue.value == issueText &&
+                        isCallTarget(targetId) &&
+                        permissionStage == null &&
+                        isHostStarted()
+                    val hasMic = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    clearStartUi()
+                    if (sameTarget) {
+                        micDenied = !hasMic
+                        // The view model validates microphone readiness and reports any error.
+                        viewModel.start(hasMic = hasMic, foregroundOnly = true)
+                    }
+                },
+                onOpenSettings = {
+                    clearStartUi()
+                    openNotificationSettings()
+                },
+                onCancel = { clearStartUi() },
+                callSound = callSound,
+            )
+        }
     }
 }
 
@@ -491,6 +508,7 @@ internal fun BackgroundCallIssueDialog(
     onForegroundOnly: () -> Unit,
     onOpenSettings: () -> Unit,
     onCancel: () -> Unit,
+    callSound: SoundEffect = LocalSoundEffect.current,
 ) {
     val cs = MaterialTheme.colorScheme
     AlertDialog(
@@ -512,17 +530,21 @@ internal fun BackgroundCallIssueDialog(
             )
         },
         confirmButton = {
-            TextButton(onClick = onForegroundOnly) {
-                Text("Foreground only", style = MaterialTheme.typography.labelLarge)
+            CompositionLocalProvider(LocalSoundEffect provides callSound) {
+                TextButton(onClick = onForegroundOnly) {
+                    Text("Foreground only", style = MaterialTheme.typography.labelLarge)
+                }
             }
         },
         dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onOpenSettings) {
-                    Text("Settings", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                }
-                TextButton(onClick = onCancel) {
-                    Text("Cancel", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+            CompositionLocalProvider(LocalSoundEffect provides callSound) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onOpenSettings) {
+                        Text("Settings", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+                    }
+                    TextButton(onClick = onCancel) {
+                        Text("Cancel", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+                    }
                 }
             }
         },

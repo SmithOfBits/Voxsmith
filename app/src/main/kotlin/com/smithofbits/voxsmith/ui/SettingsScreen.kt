@@ -65,7 +65,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.smithofbits.voxsmith.app.DEFAULT_AUTOMATIC_MICROPHONE_MUTE
 import com.smithofbits.voxsmith.app.DEFAULT_BACKGROUND_CONVERSATIONS
+import com.smithofbits.voxsmith.app.DEFAULT_CALL_SOUND_EFFECTS
 import com.smithofbits.voxsmith.app.DEFAULT_NATURAL_INTERRUPTION
 import java.net.URI
 import java.util.Locale
@@ -73,9 +75,15 @@ import kotlin.math.round
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val APP_VERSION = "0.4.0"
+private const val APP_VERSION = "0.4.1"
 private const val BACKGROUND_CONVERSATIONS_DESCRIPTION =
     "Keep the call running in the background or with the screen locked. The microphone may remain active until you mute or end the call. Ongoing notification controls show call status and provide Mute, Unmute, and End. Applies to the next call."
+private const val AUTOMATIC_MICROPHONE_MUTE_DESCRIPTION =
+    "Automatically mute the microphone after extended inactivity."
+private const val CALL_SOUND_EFFECTS_DESCRIPTION =
+    "Play audible feedback when the call changes state."
+private const val CALL_BEHAVIOR_CAVEAT =
+    "Both settings apply to the next call. With auto-mute off, listening restarts after silence until you mute or end the call. Turning sounds off silences call controls, but Android or the recognizer may still play tones."
 private const val MIN_RATE = 0.5f
 private const val MAX_RATE = 2.0f
 private const val RATE_STEPS = 14
@@ -146,6 +154,10 @@ fun SettingsScreen(
     onNaturalInterruption: (Boolean) -> Unit = {},
     backgroundConversations: Boolean = DEFAULT_BACKGROUND_CONVERSATIONS,
     onBackgroundConversations: (Boolean) -> Unit = {},
+    automaticMicrophoneMute: Boolean = DEFAULT_AUTOMATIC_MICROPHONE_MUTE,
+    onAutomaticMicrophoneMute: (Boolean) -> Unit = {},
+    callSoundEffects: Boolean = DEFAULT_CALL_SOUND_EFFECTS,
+    onCallSoundEffects: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val vx = VoxTheme.colors
@@ -788,6 +800,68 @@ fun SettingsScreen(
                     modifier = Modifier.semantics { contentDescription = "Background conversations" },
                 )
             }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Automatic microphone mute",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        AUTOMATIC_MICROPHONE_MUTE_DESCRIPTION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = automaticMicrophoneMute,
+                    onCheckedChange = onAutomaticMicrophoneMute,
+                    enabled = !callActive,
+                    modifier = Modifier.semantics { contentDescription = "Automatic microphone mute" },
+                )
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Call sound effects",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        CALL_SOUND_EFFECTS_DESCRIPTION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = callSoundEffects,
+                    onCheckedChange = onCallSoundEffects,
+                    enabled = !callActive,
+                    modifier = Modifier.semantics { contentDescription = "Call sound effects" },
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text(
+                CALL_BEHAVIOR_CAVEAT,
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
 
             Spacer(Modifier.height(20.dp))
             VoxBanner(

@@ -42,6 +42,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +60,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoundEffect
+import androidx.compose.ui.platform.SoundEffect
+import androidx.compose.ui.platform.SoundEffectOnInteraction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -76,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smithofbits.voxsmith.core.CallState
 import com.smithofbits.voxsmith.core.InterruptionDiagnostics
+import com.smithofbits.voxsmith.core.MicrophoneReason
 import com.smithofbits.voxsmith.core.Phase
 import com.smithofbits.voxsmith.core.Request
 import com.smithofbits.voxsmith.core.RequestKind
@@ -108,6 +113,7 @@ fun CallScreen(
     onOpenAppSettings: () -> Unit,
     onResumeAudio: () -> Unit = {},
     pendingStart: Boolean = false,
+    callSoundEffects: Boolean = call.microphone.callSoundEffects,
 ) {
     val cs = MaterialTheme.colorScheme
     val density = LocalDensity.current
@@ -117,6 +123,14 @@ fun CallScreen(
     val audioPaused = active && call.audioPaused && !ending
     val request = call.request
     val showRequest = active && request != null && !ending
+    val recognitionFailure = !active && call.phase == Phase.Error &&
+        call.microphone.lastTransition == MicrophoneReason.FAILURE
+    val diagnosticsAccessible = !pendingStart && (active || recognitionFailure)
+    val soundEffectsEnabled = if (active && !pendingStart) {
+        call.microphone.callSoundEffects
+    } else {
+        callSoundEffects
+    }
     var requestTopPx by remember { mutableIntStateOf(0) }
     var diagnosticsExpanded by rememberSaveable(active) { mutableStateOf(false) }
     val lastLine = call.transcript.lastOrNull()
@@ -170,196 +184,200 @@ fun CallScreen(
     val title = session?.title?.takeIf { it.isNotBlank() }
         ?: if (session == null) "No session selected" else "Untitled session"
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(cs.background),
-    ) {
-        Column(
+    SoundEffectOnInteraction(enabled = soundEffectsEnabled) {
+        val callSound = LocalSoundEffect.current
+        Box(
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .widthIn(max = 720.dp)
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing),
+                .background(cs.background),
         ) {
-            // Top bar: back always works; back ends an active call in the app root.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                    .heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                VoxIconButton(
-                    glyph = Glyph.Back,
-                    contentDescription = when {
-                        pendingStart -> "Cancel connecting call"
-                        active -> "End call and go back"
-                        else -> "Back to sessions"
-                    },
-                    onClick = onBack,
-                    tint = cs.onSurface,
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = topBarStatus,
-                    style = if (active) {
-                        MaterialTheme.typography.labelMedium
-                    } else {
-                        MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.6.sp)
-                    },
-                    color = if (active) cs.onSurface else cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                )
-                if (active && !pendingStart) {
-                    Spacer(Modifier.width(4.dp))
-                    PlaybackDiagnosticsButton(
-                        diagnostics = call.diagnostics,
-                        expanded = diagnosticsExpanded,
-                        onClick = { diagnosticsExpanded = true },
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                VoxMark(size = 26.dp)
-                Spacer(Modifier.width(12.dp))
-            }
-
             Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(scrollState)
-                    .padding(horizontal = 20.dp),
+                    .align(Alignment.TopCenter)
+                    .widthIn(max = 720.dp)
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
             ) {
-                Spacer(Modifier.height(6.dp))
-                Text(title, style = MaterialTheme.typography.headlineMedium, color = cs.onBackground)
-                if (session != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        VoxIcon(Glyph.Folder, null, size = 15.dp, tint = cs.onSurfaceVariant)
-                        Spacer(Modifier.width(6.dp))
+                // Top bar: back always works; back ends an active call in the app root.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    VoxIconButton(
+                        glyph = Glyph.Back,
+                        contentDescription = when {
+                            pendingStart -> "Cancel connecting call"
+                            active -> "End call and go back"
+                            else -> "Back to sessions"
+                        },
+                        onClick = onBack,
+                        tint = cs.onSurface,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = topBarStatus,
+                        style = if (active) {
+                            MaterialTheme.typography.labelMedium
+                        } else {
+                            MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.6.sp)
+                        },
+                        color = if (active) cs.onSurface else cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    if (diagnosticsAccessible) {
+                        Spacer(Modifier.width(4.dp))
+                        PlaybackDiagnosticsButton(
+                            diagnostics = call.diagnostics,
+                            expanded = diagnosticsExpanded,
+                            onClick = { diagnosticsExpanded = true },
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    VoxMark(size = 26.dp)
+                    Spacer(Modifier.width(12.dp))
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 20.dp),
+                ) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(title, style = MaterialTheme.typography.headlineMedium, color = cs.onBackground)
+                    if (session != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            VoxIcon(Glyph.Folder, null, size = 15.dp, tint = cs.onSurfaceVariant)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = session.directory.ifBlank { "No directory" },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                ),
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            text = session.directory.ifBlank { "No directory" },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                            ),
+                            text = "Project ${session.projectId.ifBlank { "—" }}",
+                            style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Project ${session.projectId.ifBlank { "—" }}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Spacer(Modifier.height(18.dp))
-                CallStatusCard(call = call, host = host)
-                if (audioPaused) {
-                    Spacer(Modifier.height(10.dp))
-                    VoxPrimaryButton(
-                        text = "Resume audio",
-                        onClick = onResumeAudio,
-                        glyph = Glyph.Speaker,
-                        minHeight = 52.dp,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                if (call.error != null) {
-                    Spacer(Modifier.height(12.dp))
-                    VoxBanner(
-                        tone = BannerTone.Error,
-                        title = if (call.active || call.phase == Phase.Error) "Call problem" else "Something went wrong",
-                        message = call.error,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (permissionNotice != null) {
-                    Spacer(Modifier.height(12.dp))
-                    VoxBanner(
-                        tone = BannerTone.Warning,
-                        title = "Microphone access needed",
-                        message = permissionNotice,
-                        actionLabel = "Open Android settings",
-                        onAction = onOpenAppSettings,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                when {
-                    session == null -> {
-                        Spacer(Modifier.height(18.dp))
-                        Text(
-                            text = "Go back and choose a session before starting a call.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = cs.onSurfaceVariant,
                         )
                     }
 
-                    active -> {
-                        if (showRequest) {
-                            Spacer(Modifier.height(14.dp))
-                            RequestPanel(
-                                request = request,
-                                replying = call.replying,
-                                audioPaused = audioPaused,
-                                onReply = onReply,
-                                modifier = Modifier.onGloballyPositioned { coordinates ->
-                                    requestTopPx = coordinates.positionInParent().y.toInt()
-                                },
+                    Spacer(Modifier.height(18.dp))
+                    CallStatusCard(call = call, host = host)
+                    if (audioPaused) {
+                        Spacer(Modifier.height(10.dp))
+                        VoxPrimaryButton(
+                            text = "Resume audio",
+                            onClick = onResumeAudio,
+                            glyph = Glyph.Speaker,
+                            minHeight = 52.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    if (call.error != null) {
+                        Spacer(Modifier.height(12.dp))
+                        VoxBanner(
+                            tone = BannerTone.Error,
+                            title = if (call.active || call.phase == Phase.Error) "Call problem" else "Something went wrong",
+                            message = call.error,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (permissionNotice != null) {
+                        Spacer(Modifier.height(12.dp))
+                        VoxBanner(
+                            tone = BannerTone.Warning,
+                            title = "Microphone access needed",
+                            message = permissionNotice,
+                            actionLabel = "Open Android settings",
+                            onAction = onOpenAppSettings,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    when {
+                        session == null -> {
+                            Spacer(Modifier.height(18.dp))
+                            Text(
+                                text = "Go back and choose a session before starting a call.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = cs.onSurfaceVariant,
                             )
                         }
-                        Spacer(Modifier.height(20.dp))
-                        TranscriptBlock(call = call, hasRequest = showRequest)
+
+                        active -> {
+                            if (showRequest) {
+                                Spacer(Modifier.height(14.dp))
+                                RequestPanel(
+                                    request = request,
+                                    replying = call.replying,
+                                    audioPaused = audioPaused,
+                                    onReply = onReply,
+                                    modifier = Modifier.onGloballyPositioned { coordinates ->
+                                        requestTopPx = coordinates.positionInParent().y.toInt()
+                                    },
+                                )
+                            }
+                            Spacer(Modifier.height(20.dp))
+                            TranscriptBlock(call = call, hasRequest = showRequest)
+                        }
+
+                        else -> {
+                            Spacer(Modifier.height(18.dp))
+                            CallIntroCard()
+                        }
                     }
 
-                    else -> {
-                        Spacer(Modifier.height(18.dp))
-                        CallIntroCard()
-                    }
+                    Spacer(Modifier.height(24.dp))
                 }
 
-                Spacer(Modifier.height(24.dp))
+                CallDock(
+                    active = active,
+                    ending = ending,
+                    muted = call.muted,
+                    interruption = call.interruption,
+                    phase = call.phase,
+                    audioPaused = audioPaused,
+                    pendingStart = pendingStart,
+                    canStopSpeaking = call.canStopSpeaking,
+                    hasSession = session != null,
+                    routes = routes,
+                    selectedRoute = selectedRoute,
+                    onStart = onStart,
+                    onEnd = onEnd,
+                    onToggleMute = onToggleMute,
+                    onStopSpeaking = onStopSpeaking,
+                    onRoute = onRoute,
+                    callSound = callSound,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
-
-            CallDock(
-                active = active,
-                ending = ending,
-                muted = call.muted,
-                interruption = call.interruption,
-                phase = call.phase,
-                audioPaused = audioPaused,
-                pendingStart = pendingStart,
-                canStopSpeaking = call.canStopSpeaking,
-                hasSession = session != null,
-                routes = routes,
-                selectedRoute = selectedRoute,
-                onStart = onStart,
-                onEnd = onEnd,
-                onToggleMute = onToggleMute,
-                onStopSpeaking = onStopSpeaking,
-                onRoute = onRoute,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        if (active && diagnosticsExpanded) {
-            PlaybackDiagnosticsDialog(
-                diagnostics = call.diagnostics,
-                onDismiss = { diagnosticsExpanded = false },
-                interruption = call.interruption,
-            )
+            if (diagnosticsAccessible && diagnosticsExpanded) {
+                PlaybackDiagnosticsDialog(
+                    call = call,
+                    onDismiss = { diagnosticsExpanded = false },
+                    callSound = callSound,
+                )
+            }
         }
     }
 }
@@ -1041,6 +1059,7 @@ private fun CallDock(
     onToggleMute: () -> Unit,
     onStopSpeaking: () -> Unit,
     onRoute: (Int) -> Unit,
+    callSound: SoundEffect,
     modifier: Modifier = Modifier,
 ) {
     if (!hasSession) return
@@ -1189,6 +1208,7 @@ private fun CallDock(
                                 selectedRoute = selectedRoute,
                                 enabled = !ending && !audioPaused && !pendingStart,
                                 onRoute = onRoute,
+                                callSound = callSound,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -1239,6 +1259,7 @@ private fun RouteButton(
     selectedRoute: Int?,
     enabled: Boolean,
     onRoute: (Int) -> Unit,
+    callSound: SoundEffect,
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -1278,64 +1299,66 @@ private fun RouteButton(
             shape = RoundedCornerShape(18.dp),
             containerColor = cs.surfaceContainerHigh,
         ) {
-            Text(
-                text = "AUDIO OUTPUT",
-                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.2.sp),
-                color = cs.onSurfaceVariant,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
-            )
-            if (routes.isEmpty()) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            "No audio routes available",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = cs.onSurfaceVariant,
-                        )
-                    },
-                    onClick = {},
-                    enabled = false,
+            CompositionLocalProvider(LocalSoundEffect provides callSound) {
+                Text(
+                    text = "AUDIO OUTPUT",
+                    style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.2.sp),
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
                 )
-            } else {
-                routes.forEach { route ->
-                    val isCurrent = route.id == selectedRoute
-                    val trailing: (@Composable () -> Unit)? = if (isCurrent) {
-                        {
-                            Text(
-                                text = "Current",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onPrimaryContainer,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(cs.primaryContainer)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
-                        }
-                    } else {
-                        null
-                    }
+                if (routes.isEmpty()) {
                     DropdownMenuItem(
                         text = {
                             Text(
-                                text = route.label.ifBlank { "Route ${route.id}" },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = cs.onSurface,
+                                "No audio routes available",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = cs.onSurfaceVariant,
                             )
                         },
-                        onClick = {
-                            expanded = false
-                            if (!isCurrent && enabled) onRoute(route.id)
-                        },
-                        modifier = Modifier.semantics { selected = isCurrent },
-                        leadingIcon = {
-                            if (isCurrent) {
-                                VoxIcon(Glyph.Check, null, size = 18.dp, tint = cs.primary)
-                            } else {
-                                Spacer(Modifier.size(18.dp))
-                            }
-                        },
-                        trailingIcon = trailing,
+                        onClick = {},
+                        enabled = false,
                     )
+                } else {
+                    routes.forEach { route ->
+                        val isCurrent = route.id == selectedRoute
+                        val trailing: (@Composable () -> Unit)? = if (isCurrent) {
+                            {
+                                Text(
+                                    text = "Current",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onPrimaryContainer,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(cs.primaryContainer)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = route.label.ifBlank { "Route ${route.id}" },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = cs.onSurface,
+                                )
+                            },
+                            onClick = {
+                                expanded = false
+                                if (!isCurrent && enabled) onRoute(route.id)
+                            },
+                            modifier = Modifier.semantics { selected = isCurrent },
+                            leadingIcon = {
+                                if (isCurrent) {
+                                    VoxIcon(Glyph.Check, null, size = 18.dp, tint = cs.primary)
+                                } else {
+                                    Spacer(Modifier.size(18.dp))
+                                }
+                            },
+                            trailingIcon = trailing,
+                        )
+                    }
                 }
             }
         }

@@ -20,17 +20,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalSoundEffect
+import androidx.compose.ui.platform.SoundEffect
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.smithofbits.voxsmith.core.CallState
 import com.smithofbits.voxsmith.core.Eligibility
-import com.smithofbits.voxsmith.core.InterruptionDiagnostics
 import com.smithofbits.voxsmith.core.PlaybackMode
 import com.smithofbits.voxsmith.core.PlaybackReason
 import com.smithofbits.voxsmith.core.TurnDiagnostics
@@ -182,11 +185,13 @@ internal fun PlaybackDiagnosticsButton(
 
 @Composable
 internal fun PlaybackDiagnosticsDialog(
-    diagnostics: TurnDiagnostics?,
+    call: CallState,
     onDismiss: () -> Unit,
-    interruption: InterruptionDiagnostics = InterruptionDiagnostics(),
+    callSound: SoundEffect = LocalSoundEffect.current,
 ) {
     val cs = MaterialTheme.colorScheme
+    val diagnostics = call.diagnostics
+    val interruption = call.interruption
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = cs.surfaceContainerHigh,
@@ -240,15 +245,26 @@ internal fun PlaybackDiagnosticsDialog(
                         modifier = Modifier.padding(top = 2.dp),
                     )
                 }
+                Text(
+                    text = "Microphone diagnostics",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onSurface,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                microphoneDiagnosticsFields(call).forEach { field ->
+                    DiagnosticsFieldRow(field)
+                }
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = cs.primary),
-            ) {
-                Text("Close", style = MaterialTheme.typography.labelLarge)
+            CompositionLocalProvider(LocalSoundEffect provides callSound) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = cs.primary),
+                ) {
+                    Text("Close", style = MaterialTheme.typography.labelLarge)
+                }
             }
         },
     )
