@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smithofbits.voxsmith.core.CallState
+import com.smithofbits.voxsmith.core.InterruptionDiagnostics
 import com.smithofbits.voxsmith.core.Phase
 import com.smithofbits.voxsmith.core.Request
 import com.smithofbits.voxsmith.core.RequestKind
@@ -318,6 +319,7 @@ fun CallScreen(
                 active = active,
                 ending = ending,
                 muted = call.muted,
+                interruption = call.interruption,
                 phase = call.phase,
                 canStopSpeaking = call.canStopSpeaking,
                 hasSession = session != null,
@@ -335,6 +337,7 @@ fun CallScreen(
             PlaybackDiagnosticsDialog(
                 diagnostics = call.diagnostics,
                 onDismiss = { diagnosticsExpanded = false },
+                interruption = call.interruption,
             )
         }
     }
@@ -972,6 +975,7 @@ private fun CallDock(
     active: Boolean,
     ending: Boolean,
     muted: Boolean,
+    interruption: InterruptionDiagnostics,
     phase: Phase,
     canStopSpeaking: Boolean,
     hasSession: Boolean,
@@ -1012,6 +1016,25 @@ private fun CallDock(
                         .fillMaxWidth()
                         .padding(12.dp),
                 ) {
+                    val interruptionFeedback = if (ending) {
+                        null
+                    } else {
+                        interruptionFeedbackText(interruption, muted)
+                    }
+                    if (interruptionFeedback != null) {
+                        Text(
+                            text = interruptionFeedback,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),

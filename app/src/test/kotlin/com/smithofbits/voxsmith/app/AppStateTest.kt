@@ -17,6 +17,8 @@ class AppStateTest {
         assertEquals(1f, state.rate, 0f)
         assertTrue(DEFAULT_STREAMING)
         assertTrue("Fresh settings default streaming on", state.streaming)
+        assertFalse(DEFAULT_NATURAL_INTERRUPTION)
+        assertFalse("Fresh settings default natural interruption off", state.naturalInterruption)
         assertFalse(state.saved)
         assertNull(state.version)
         assertFalse(state.busy)
@@ -36,6 +38,7 @@ class AppStateTest {
         val updated = AppState().copy(
             origin = "https://vox.example.test",
             streaming = false,
+            naturalInterruption = true,
             saved = true,
             busy = true,
             version = "2.6.7",
@@ -49,6 +52,7 @@ class AppStateTest {
         assertEquals("en-US", updated.language)
         assertEquals(1f, updated.rate, 0f)
         assertFalse(updated.streaming)
+        assertTrue(updated.naturalInterruption)
         assertTrue(updated.saved)
         assertTrue(updated.busy)
         assertEquals("2.6.7", updated.version)
@@ -56,6 +60,16 @@ class AppStateTest {
         assertTrue(updated.more)
         assertEquals(session, updated.selected)
         assertEquals("Something failed", updated.error)
+    }
+
+    @Test
+    fun resetStateRestoresNaturalInterruptionOffDefault() {
+        val enabled = AppState(streaming = false, naturalInterruption = true, saved = true)
+        assertTrue(enabled.naturalInterruption)
+        val reset = AppState()
+        assertEquals(DEFAULT_NATURAL_INTERRUPTION, reset.naturalInterruption)
+        assertFalse(reset.naturalInterruption)
+        assertFalse(reset.saved)
     }
 
     @Test

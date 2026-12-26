@@ -22,6 +22,10 @@ import com.smithofbits.voxsmith.app.VoxViewModel
 import com.smithofbits.voxsmith.core.CallAudio
 import com.smithofbits.voxsmith.core.CallState
 import com.smithofbits.voxsmith.core.Conversation
+import com.smithofbits.voxsmith.core.InterruptionListener
+import com.smithofbits.voxsmith.core.InterruptionRoute
+import com.smithofbits.voxsmith.core.InterruptionStage
+import com.smithofbits.voxsmith.core.InterruptionStatus
 import com.smithofbits.voxsmith.core.Line
 import com.smithofbits.voxsmith.core.Phase
 import com.smithofbits.voxsmith.core.PlaybackMode
@@ -254,6 +258,175 @@ class CallRecreationTest {
         } finally { cleanup(h) }
     }
 
+    @Test fun naturalInterruptionListenerRetainsAcrossRotationReattachesOnUnmuteAndQueuesUntilSettlement() {
+        val h = installHarness(FakeInput(), FakeOutput(), naturalInterruption = true)
+        try {
+            openSessionViaUi(h)
+            onMain {
+                h.conversation.start(
+                    SESSION_A.id, "en-US", 1f,
+                    hasMic = true,
+                    streaming = true,
+                    naturalInterruption = true,
+                )
+            }
+            await("listening") {
+                h.call.active && h.call.phase == Phase.Listening && h.input.captures == 1 &&
+                    h.input.hasPending && h.audio.acquires == 1
+            }
+            val speaker = selectSpeaker(h)
+            h.input.respond(PROMPT_TEXT)
+            await("waiting") {
+                h.call.phase == Phase.Waiting && h.remote.submissions.size == 1 &&
+                    h.remote.active == 1 && h.input.captures == 1
+            }
+            val turn = requireNotNull(h.remote.last)
+            turn.send(TurnUpdate.Preview(PREVIEW_RAW))
+            await("preview playback requested") {
+                h.output.awaitingSynth && h.output.nexts == 1 && h.call.phase == Phase.Speaking
+            }
+            h.output.allowSynthStart()
+            await("preview synthesis") { h.output.synthBlocked && h.output.synthStarts == 1 }
+            h.output.finishSynth()
+            await("preview playback") {
+                h.output.playBlocked && h.output.playStarts == 1 && h.output.synthDone == 1
+            }
+            val listener = requireNotNull(h.output.currentListener) { "interruption listener not installed" }
+            assertEquals("en-US", listener.language)
+            onMain {
+                listener.onStatus(
+                    InterruptionStatus(
+                        stage = InterruptionStage.MONITORING,
+                        route = InterruptionRoute.SPEAKER,
+                        aecAvailable = true,
+                        aecActive = true,
+                    )
+                )
+            }
+            await("monitoring") { h.call.interruption.status.stage == InterruptionStage.MONITORING }
+            val setsBeforeRotation = h.output.listenerSets
+            h.rotateAndRetain(speaker, "monitoring on Speaker")
+            assertSame("listener must survive rotation", listener, h.output.currentListener)
+            assertEquals(setsBeforeRotation, h.output.listenerSets)
+
+            compose.onNodeWithText("Mute").performClick()
+            await("muted detach") {
+                h.call.muted && h.call.interruption.status.stage == InterruptionStage.MUTED &&
+                    h.output.currentListener == null
+            }
+            assertTrue(h.output.listenerDetaches >= 1)
+            assertEquals(
+                listOf(1, 1, 0, 1),
+                listOf(h.output.streams, h.output.playStarts, h.output.playDone, h.remote.submissions.size),
+            )
+            compose.onNodeWithText("Unmute").performClick()
+            await("unmuted reattach") {
+                !h.call.muted && h.output.currentListener != null && h.call.phase == Phase.Speaking
+            }
+            val active = requireNotNull(h.output.currentListener)
+            assertEquals("en-US", active.language)
+            assertEquals(
+                listOf(1, 1, 0, 1),
+                listOf(h.output.streams, h.output.playStarts, h.output.playDone, h.remote.submissions.size),
+            )
+            assertEquals(1, h.input.captures)
+
+            onMain {
+                active.onStatus(
+                    InterruptionStatus(
+                        stage = InterruptionStage.VERIFYING,
+                        route = InterruptionRoute.SPEAKER,
+                        aecAvailable = true,
+                        aecActive = true,
+                    )
+                )
+            }
+            await("verifying") { h.call.interruption.status.stage == InterruptionStage.VERIFYING }
+            val setsBeforeVerifyingRotation = h.output.listenerSets
+            h.rotateAndRetain(speaker, "VERIFYING")
+            assertSame("listener must survive VERIFYING rotation", active, h.output.currentListener)
+            assertEquals(setsBeforeVerifyingRotation, h.output.listenerSets)
+
+            var accepted = false
+            onMain { accepted = active.onRecognized("Follow up after pause", 120L, 45L, 60L) }
+            assertTrue("verified interruption must be accepted", accepted)
+            await("queued") {
+                h.call.interruption.status.stage == InterruptionStage.QUEUED &&
+                    h.call.interruption.count == 1 && h.output.stops >= 1 &&
+                    h.output.streamCancels == 1 && h.output.streamEnds == 1
+            }
+            assertEquals(1, h.remote.submissions.size)
+            assertEquals(1, h.input.captures)
+            assertFalse(h.input.hasPending)
+            h.recreateAndRetain(speaker, "queued after interruption")
+            assertEquals("no POST before durable final", 1, h.remote.submissions.size)
+
+            turn.send(TurnUpdate.Finished(FINAL_TEXT))
+            await("exactly one queued POST") {
+                h.remote.submissions.size == 2 &&
+                    h.remote.submissions.last().text == "Follow up after pause" &&
+                    h.call.transcript.containsAll(
+                        listOf(Line(true, PROMPT_TEXT), Line(false, FINAL_TEXT))
+                    )
+            }
+            compose.waitForIdle()
+            assertEquals(2, h.remote.submissions.size)
+            val queued = h.remote.submissions[1]
+            assertTrue(
+                queued.sessionId == SESSION_A.id && queued.streaming && queued.promptId.startsWith("msg_")
+            )
+            val second = requireNotNull(h.remote.last)
+            second.send(TurnUpdate.Finished("Second final."))
+            await("second synthesis requested") { h.output.awaitingSynth && h.output.nexts == 2 }
+            h.output.allowSynthStart()
+            await("second synthesis") { h.output.synthBlocked && h.output.synthStarts == 2 }
+            h.output.finishSynth()
+            await("second playback") { h.output.playStarts == 2 && h.output.synthDone == 2 }
+            val secondListener = requireNotNull(h.output.currentListener)
+            onMain {
+                secondListener.onStatus(
+                    InterruptionStatus(
+                        stage = InterruptionStage.VERIFYING,
+                        route = InterruptionRoute.SPEAKER,
+                        aecAvailable = true,
+                        aecActive = true,
+                    )
+                )
+            }
+            await("second verifying") {
+                h.call.interruption.status.stage == InterruptionStage.VERIFYING && h.call.active
+            }
+
+            compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+            await("background cleanup during verifying") {
+                !h.call.active && h.call.phase == Phase.Ready && h.audio.releases == 1 &&
+                    h.output.closes == 1 && h.output.currentListener == null &&
+                    !h.input.hasPending && h.remote.active == 0
+            }
+            assertFalse(h.audio.owned)
+            var lateAccepted = true
+            onMain { lateAccepted = secondListener.onRecognized("Late after background", 1L, 2L, 3L) }
+            assertFalse("late callback after background must be rejected", lateAccepted)
+            onMain {
+                secondListener.onStatus(
+                    InterruptionStatus(
+                        stage = InterruptionStage.MONITORING,
+                        route = InterruptionRoute.SPEAKER,
+                    )
+                )
+            }
+            compose.waitForIdle()
+            assertEquals(2, h.remote.submissions.size)
+            assertTrue(h.call.transcript.isEmpty())
+            assertEquals(1, h.input.captures)
+            compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.waitForIdle()
+            assertFalse(h.call.active)
+            assertEquals(Phase.Ready, h.call.phase)
+            assertEquals(2, h.remote.submissions.size)
+        } finally { cleanup(h) }
+    }
+
     @After fun restoreInitialOrientation() {
         val requested = originalRequestedOrientation ?: return
         val originalConfig = originalConfigOrientation ?: return
@@ -284,7 +457,11 @@ class CallRecreationTest {
         compose.onNodeWithText("Start call").assertIsDisplayed()
         compose.onNodeWithText(SESSION_A.title).assertExists()
     }
-    private fun installHarness(input: FakeInput, output: FakeOutput): Harness {
+    private fun installHarness(
+        input: FakeInput,
+        output: FakeOutput,
+        naturalInterruption: Boolean = false,
+    ): Harness {
         val activity = currentActivity()
         if (originalRequestedOrientation == null) {
             originalRequestedOrientation = activity.requestedOrientation
@@ -298,7 +475,7 @@ class CallRecreationTest {
             vm = ViewModelProvider(activity)[VoxViewModel::class.java]
             audio = CountingAudio(VmBridge.callAudio(vm))
             conversation = Conversation(vm.viewModelScope, remote, input, output, audio) { text -> withContext(Dispatchers.Default) { prepareSpeech(text) } }
-            VmBridge.wire(vm, AppState(origin = ORIGIN, username = "opencode", language = "en-US", rate = 1f, streaming = true, saved = true, version = "2.6.7", sessions = listOf(SESSION_A, SESSION_B)), conversation)
+            VmBridge.wire(vm, AppState(origin = ORIGIN, username = "opencode", language = "en-US", rate = 1f, streaming = true, naturalInterruption = naturalInterruption, saved = true, version = "2.6.7", sessions = listOf(SESSION_A, SESSION_B)), conversation)
         }
         compose.waitForIdle()
         return Harness(vm, conversation, input, output, remote, audio)
@@ -473,8 +650,15 @@ private class FakeOutput : VoiceOutput {
     @Volatile var synthDone = 0; @Volatile var playStarts = 0; @Volatile var playBlocked = false
     @Volatile var playDone = 0; @Volatile var streamCancels = 0; @Volatile var streamEnds = 0
     @Volatile var stops = 0; @Volatile var closes = 0; @Volatile var blocks: List<String> = emptyList()
+    @Volatile var currentListener: InterruptionListener? = null
+    @Volatile var listenerSets = 0; @Volatile var listenerDetaches = 0
     private val gates = List(3) { Channel<Unit>(Channel.UNLIMITED) }
     override suspend fun prepare(language: String, rate: Float) { prepares += 1 }
+    override fun setInterruption(listener: InterruptionListener?) {
+        currentListener = listener
+        listenerSets += 1
+        if (listener == null) listenerDetaches += 1
+    }
     override suspend fun speak(text: String) = Unit
     override suspend fun speakStream(timing: TurnTiming, onBusy: (Boolean) -> Unit, next: suspend () -> String?) {
         streams += 1

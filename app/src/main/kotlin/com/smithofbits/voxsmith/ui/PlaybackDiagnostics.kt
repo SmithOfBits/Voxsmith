@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.smithofbits.voxsmith.core.Eligibility
+import com.smithofbits.voxsmith.core.InterruptionDiagnostics
 import com.smithofbits.voxsmith.core.PlaybackMode
 import com.smithofbits.voxsmith.core.PlaybackReason
 import com.smithofbits.voxsmith.core.TurnDiagnostics
@@ -183,6 +184,7 @@ internal fun PlaybackDiagnosticsButton(
 internal fun PlaybackDiagnosticsDialog(
     diagnostics: TurnDiagnostics?,
     onDismiss: () -> Unit,
+    interruption: InterruptionDiagnostics = InterruptionDiagnostics(),
 ) {
     val cs = MaterialTheme.colorScheme
     AlertDialog(
@@ -197,24 +199,42 @@ internal fun PlaybackDiagnosticsDialog(
             )
         },
         text = {
-            if (diagnostics == null) {
-                Text(
-                    text = "No response yet. Details appear after a turn is accepted.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = cs.onSurfaceVariant,
-                )
-            } else {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 360.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+            val detailedInterruption = showsInterruptionDetails(interruption)
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (diagnostics == null) {
+                    Text(
+                        text = "No response yet. Details appear after a turn is accepted.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurfaceVariant,
+                    )
+                } else {
                     playbackDiagnosticsFields(diagnostics).forEach { field ->
                         DiagnosticsFieldRow(field)
                     }
                     Text(
                         text = PLAYBACK_DIAGNOSTICS_TIMING_NOTE,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+                Text(
+                    text = "Interruption diagnostics",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onSurface,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                interruptionDiagnosticsFields(interruption).forEach { field ->
+                    DiagnosticsFieldRow(field)
+                }
+                if (detailedInterruption) {
+                    Text(
+                        text = INTERRUPTION_DIAGNOSTICS_TIMING_NOTE,
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp),

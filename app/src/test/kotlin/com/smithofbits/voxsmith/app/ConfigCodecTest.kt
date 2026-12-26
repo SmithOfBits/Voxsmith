@@ -25,6 +25,7 @@ class ConfigCodecTest {
     private fun sampleConfig(
         selected: StoredSelection? = sampleSelection(),
         streaming: Boolean = DEFAULT_STREAMING,
+        naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
     ) = StoredConfig(
         origin = "https://vox.example.test:8443",
         username = "opencode",
@@ -33,6 +34,7 @@ class ConfigCodecTest {
         selected = selected,
         credential = sampleBlob(),
         streaming = streaming,
+        naturalInterruption = naturalInterruption,
     )
 
     @Test
@@ -45,6 +47,7 @@ class ConfigCodecTest {
         assertEquals(original.language, decoded.language)
         assertEquals(original.rate, decoded.rate, 0f)
         assertTrue("Fresh config default streaming should be on", decoded.streaming)
+        assertFalse("Fresh config default natural interruption should be off", decoded.naturalInterruption)
         assertEquals(original.selected, decoded.selected)
         assertEquals("ses_selected", decoded.selected?.id)
         assertEquals("Synthetic session title", decoded.selected?.title)
@@ -101,6 +104,47 @@ class ConfigCodecTest {
         assertNull(ConfigCodec.decode(replaceProperty(valid, "streaming", "yes")))
         assertNull(ConfigCodec.decode(replaceProperty(valid, "streaming", "")))
         assertNull(ConfigCodec.decode(replaceProperty(valid, "streaming", "TRUE")))
+    }
+
+    @Test
+    fun naturalInterruptionSettingRoundTripsExplicitOnAndOff() {
+        val offDecoded = ConfigCodec.decode(ConfigCodec.encode(sampleConfig(naturalInterruption = false)))
+        val onDecoded = ConfigCodec.decode(ConfigCodec.encode(sampleConfig(naturalInterruption = true)))
+        assertNotNull(offDecoded)
+        assertNotNull(onDecoded)
+        assertFalse("Explicit naturalInterruption=false should round-trip", offDecoded!!.naturalInterruption)
+        assertTrue("Explicit naturalInterruption=true should round-trip", onDecoded!!.naturalInterruption)
+        assertUnchangedFields(offDecoded)
+        assertUnchangedFields(onDecoded)
+    }
+
+    @Test
+    fun legacyConfigMissingNaturalInterruptionKeyDefaultsOff() {
+        val encoded = ConfigCodec.encode(sampleConfig(streaming = false, naturalInterruption = true))
+        val legacy = encoded.lines().filterNot { it.startsWith("naturalInterruption=") }.joinToString("\n")
+        assertFalse(legacy.contains("naturalInterruption="))
+        val decoded = ConfigCodec.decode(legacy)
+        assertNotNull(decoded)
+        assertFalse("Legacy missing key must default off", decoded!!.naturalInterruption)
+        assertEquals(DEFAULT_NATURAL_INTERRUPTION, decoded.naturalInterruption)
+        assertFalse("Other preferences must survive legacy migration", decoded.streaming)
+        assertUnchangedFields(decoded)
+    }
+
+    @Test
+    fun invalidNaturalInterruptionValueFailsClosed() {
+        val valid = ConfigCodec.encode(sampleConfig(naturalInterruption = true))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "naturalInterruption", "yes")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "naturalInterruption", "")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "naturalInterruption", "TRUE")))
+        assertNull(ConfigCodec.decode(replaceProperty(valid, "naturalInterruption", "1")))
+    }
+
+    @Test
+    fun naturalInterruptionKeepsConfigFormatAndEnvelopeVersionUnchanged() {
+        val encoded = ConfigCodec.encode(sampleConfig(naturalInterruption = true))
+        assertTrue(encoded.lines().any { it.trim() == "format=2" })
+        assertTrue(SettingsEnvelope.aad().contentEquals("voxsmith:settings:v1".toByteArray(Charsets.UTF_8)))
     }
 
     @Test

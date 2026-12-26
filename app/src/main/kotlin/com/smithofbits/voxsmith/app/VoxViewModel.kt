@@ -103,6 +103,7 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                             language = config.language,
                             rate = config.rate,
                             streaming = config.streaming,
+                            naturalInterruption = config.naturalInterruption,
                             saved = true,
                             selected = config.selected?.toSession(),
                         )
@@ -332,6 +333,7 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                         language = current.language,
                         rate = current.rate,
                         streaming = current.streaming,
+                        naturalInterruption = current.naturalInterruption,
                         selected = restoredSelection?.toStoredSelection(),
                         credential = blob,
                     )
@@ -505,6 +507,12 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.saved) schedulePreferencePersist()
     }
 
+    fun naturalInterruption(enabled: Boolean) {
+        if (_state.value.naturalInterruption == enabled) return
+        _state.update { it.copy(naturalInterruption = enabled) }
+        if (_state.value.saved) schedulePreferencePersist()
+    }
+
     fun forget() {
         connectJob?.cancel()
         sessionsJob?.cancel()
@@ -549,7 +557,14 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
         }
         try {
             val conversation = ensureConversation(client)
-            conversation.start(session.id, snapshot.language, snapshot.rate, hasMic, streaming = snapshot.streaming)
+            conversation.start(
+                session.id,
+                snapshot.language,
+                snapshot.rate,
+                hasMic,
+                streaming = snapshot.streaming,
+                naturalInterruption = snapshot.naturalInterruption,
+            )
             if (_state.value.error != null) {
                 _state.update { it.copy(error = null) }
             }
@@ -683,6 +698,7 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
                     language = current.language,
                     rate = current.rate,
                     streaming = current.streaming,
+                    naturalInterruption = current.naturalInterruption,
                     selected = current.selected?.toStoredSelection() ?: base.selected,
                     credential = base.credential,
                 )
@@ -705,7 +721,8 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value
         val selected = current.selected?.toStoredSelection() ?: stored.selected
         if (stored.language != current.language || stored.rate != current.rate ||
-            stored.streaming != current.streaming || stored.selected != selected
+            stored.streaming != current.streaming ||
+            stored.naturalInterruption != current.naturalInterruption || stored.selected != selected
         ) {
             schedulePreferencePersist()
         }

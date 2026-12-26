@@ -198,6 +198,70 @@ class AppStorageKeystoreTest {
     }
 
     @Test
+    fun naturalInterruptionLegacyDefaultsOffAndExplicitValuesRoundTrip() {
+        val sandbox = sandbox()
+        try {
+            val secret = syntheticSecret()
+            val innerAad = CredentialBinding.aad(syntheticOrigin, syntheticUsername)
+            val credentialBlob = sandbox.cipher.encrypt(secret, innerAad)
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            val explicitOn = StoredConfig(
+                origin = syntheticOrigin,
+                username = syntheticUsername,
+                language = "en-US",
+                rate = 1f,
+                selected = syntheticSelection,
+                credential = credentialBlob,
+                streaming = true,
+                naturalInterruption = true,
+            )
+            val legacyPlaintext = ConfigCodec.encode(explicitOn)
+                .lines()
+                .filterNot { it.startsWith("naturalInterruption=") }
+                .joinToString("\n")
+            assertFalse(legacyPlaintext.contains("naturalInterruption="))
+            val encryptedLegacy = sandbox.cipher.encrypt(legacyPlaintext, SettingsEnvelope.aad())
+                ?: throw AssertionError("Android Keystore encryption should succeed")
+            assertTrue("Expected sandbox directory creation", sandbox.directory.mkdirs())
+            configFile(sandbox).writeBytes(encryptedLegacy)
+
+            val legacyLoaded = sandbox.storage.load()
+            assertTrue("Expected a loaded legacy config, got $legacyLoaded", legacyLoaded is ConfigLoad.Loaded)
+            val legacy = (legacyLoaded as ConfigLoad.Loaded).config
+            assertFalse("Legacy settings without the key must default off", legacy.naturalInterruption)
+            assertEquals(DEFAULT_NATURAL_INTERRUPTION, legacy.naturalInterruption)
+            assertEquals(syntheticOrigin, legacy.origin)
+            assertEquals(syntheticUsername, legacy.username)
+            assertEquals(syntheticSelection, legacy.selected)
+            assertArrayEquals(credentialBlob, legacy.credential)
+            assertEquals(secret, sandbox.cipher.decrypt(legacy.credential, innerAad))
+
+            assertTrue("Explicit naturalInterruption=true write should succeed", sandbox.storage.write(explicitOn))
+            val onLoaded = sandbox.storage.load() as ConfigLoad.Loaded
+            assertTrue("Explicit naturalInterruption=true should round-trip", onLoaded.config.naturalInterruption)
+            assertFalse(
+                "Encrypted settings must not expose the preference key",
+                containsBytes(configFile(sandbox).readBytes(), "naturalInterruption".toByteArray(Charsets.UTF_8))
+            )
+            val explicitOff = StoredConfig(
+                origin = syntheticOrigin,
+                username = syntheticUsername,
+                language = "en-US",
+                rate = 1f,
+                selected = syntheticSelection,
+                credential = credentialBlob,
+                streaming = true,
+                naturalInterruption = false,
+            )
+            assertTrue("Explicit naturalInterruption=false write should succeed", sandbox.storage.write(explicitOff))
+            val offLoaded = sandbox.storage.load() as ConfigLoad.Loaded
+            assertFalse("Explicit naturalInterruption=false should round-trip", offLoaded.config.naturalInterruption)
+        } finally {
+            sandbox.cleanup()
+        }
+    }
+
+    @Test
     fun keystoreCipherRejectsWrongBindingTamperingAndMissingKey() {
         val sandbox = sandbox()
         try {

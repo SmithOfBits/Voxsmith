@@ -65,13 +65,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.smithofbits.voxsmith.app.DEFAULT_NATURAL_INTERRUPTION
 import java.net.URI
 import java.util.Locale
 import kotlin.math.round
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val APP_VERSION = "0.2.0"
+private const val APP_VERSION = "0.3.0"
 private const val MIN_RATE = 0.5f
 private const val MAX_RATE = 2.0f
 private const val RATE_STEPS = 14
@@ -138,6 +139,8 @@ fun SettingsScreen(
     onForget: () -> Unit,
     onBack: () -> Unit,
     onBrowseSessions: () -> Unit,
+    naturalInterruption: Boolean = DEFAULT_NATURAL_INTERRUPTION,
+    onNaturalInterruption: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val vx = VoxTheme.colors
@@ -725,6 +728,32 @@ fun SettingsScreen(
                     checked = streaming,
                     onCheckedChange = onStreaming,
                     modifier = Modifier.semantics { contentDescription = "Streaming responses" },
+                )
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Natural interruption",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "Interrupt the assistant by speaking while it replies. The microphone remains active during playback.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = naturalInterruption,
+                    onCheckedChange = onNaturalInterruption,
+                    modifier = Modifier.semantics { contentDescription = "Natural interruption" },
                 )
             }
 

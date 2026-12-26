@@ -71,6 +71,7 @@ class AppConfigStorageTest {
                 selected = firstSelection,
                 credential = sampleBlob(1),
                 streaming = false,
+                naturalInterruption = false,
             )
             assertTrue(storage.write(first))
             val file = File(directory, AppConfigStorage.FILE_NAME)
@@ -85,6 +86,7 @@ class AppConfigStorageTest {
             assertFalse(rawText.contains("/synthetic/project"))
             assertFalse(rawText.contains("en-US"))
             assertFalse(rawText.contains("credential="))
+            assertFalse(rawText.contains("naturalInterruption"))
 
             val loaded = storage.load()
             assertTrue(loaded is ConfigLoad.Loaded)
@@ -94,6 +96,7 @@ class AppConfigStorageTest {
             assertEquals(first.language, stored.language)
             assertEquals(first.rate, stored.rate, 0f)
             assertFalse("Explicit streaming=false should persist", stored.streaming)
+            assertFalse("Explicit naturalInterruption=false should persist", stored.naturalInterruption)
             assertEquals(firstSelection, stored.selected)
             assertTrue(first.credential.contentEquals(stored.credential))
 
@@ -105,6 +108,7 @@ class AppConfigStorageTest {
                 selected = null,
                 credential = sampleBlob(2),
                 streaming = true,
+                naturalInterruption = true,
             )
             assertTrue("Overwriting an existing config should succeed", storage.write(second))
             val secondLoaded = storage.load() as ConfigLoad.Loaded
@@ -112,6 +116,7 @@ class AppConfigStorageTest {
             assertEquals(second.username, secondLoaded.config.username)
             assertEquals("el-GR", secondLoaded.config.language)
             assertTrue("Explicit streaming=true should persist", secondLoaded.config.streaming)
+            assertTrue("Explicit naturalInterruption=true should persist", secondLoaded.config.naturalInterruption)
             assertNull(secondLoaded.config.selected)
 
             val tampered = raw.copyOf()

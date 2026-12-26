@@ -139,6 +139,8 @@ fun VoxApp(viewModel: VoxViewModel) {
             onForget = { viewModel.forget() },
             onBack = { route = ROUTE_SESSIONS },
             onBrowseSessions = { route = ROUTE_SESSIONS },
+            naturalInterruption = state.naturalInterruption,
+            onNaturalInterruption = { enabled -> viewModel.naturalInterruption(enabled) },
         )
 
         VoxScreen.Sessions -> SessionsScreen(
