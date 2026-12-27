@@ -140,6 +140,7 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
     private var hostVisible = false
 
     init {
+        audio.onBluetoothFallback = voiceOutput::recoverBluetoothPlayback
         initLoadJob = viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) { storage.load() }
             when (loaded) {

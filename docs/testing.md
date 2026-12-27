@@ -296,6 +296,15 @@ Timing targets of **300–500 ms** for interruption response and **<100 ms** for
 - Interrupt playback manually with **Stop speaking**; verify immediate silence, the call stays active with call audio held, and the microphone stays closed until any active remote turn reaches durable idle plus drain/settle before a subsequent reply can be spoken.
 - Tap **End**, and separately background (`onStop`; disabled mode only in v0.4.0/v0.4.1); verify playback and capture stop, release clears the app's route request even if the communication mode was inactive, releases focus/routing/call mode, and a new call acquires and plays audibly again.
 
+**Android 17 Bluetooth route recovery (unreleased; physical verification pending):** Use a phone with a headset paired for calls and a test session with synthetic prompts. Do not record credentials or private data.
+
+- Start a call, select the Bluetooth headset from **Audio**, and verify an ordinary reply plus repeated replies after >6 s idle gaps each play once and only through the headset.
+- After an idle gap, let a reply start on the headset; if Android falls back to a built-in route or no device during the first second while the headset remains available, expect the player to pause and the same reply to continue on that headset within three seconds, without restarting or replaying.
+- If recovery fails or times out, expect no phone playback, late speech, or automatic restart; on an actual headset disconnect, expect no playback restart or late speech.
+- During a pending start, test **Stop speaking** and **End**; verify the pending start cancels with no late speech or unexpected speaker output, and **End** releases call audio.
+- During a pending start, test an actual headset disconnect and the three-second timeout; verify cancellation with no late speech, unexpected speaker output, or unrequested phone fallback.
+- Switch routes around idle gaps and pending starts, then run follow-up turns; verify no stale speech or unexpected speaker output and that follow-ups use the selected route.
+
 ### 2. Speech pacing, cleanup, and data handling
 
 With **Natural interruption** off in Settings before starting the call:

@@ -52,6 +52,15 @@ class AndroidCallAudio(context: Context) : CallAudio {
     private var modeChangedListener: AudioManager.OnModeChangedListener? = null
     private var microphoneMuteReceiver: BroadcastReceiver? = null
     private var activeExternalDeviceId: Int? = null
+    private var routeWaiter: PlaybackRouteWaiter? = null
+
+    /**
+     * Set by the app owner to handle an active-playback Bluetooth-headset fallback. The block
+     * either re-requests the same target once and returns only after positive confirmation, or
+     * throws terminal failure without a route request for the missing-availability guard. False
+     * means no active playback handled it and existing external-loss policy continues.
+     */
+    internal var onBluetoothFallback: ((suspend () -> Unit) -> Boolean)? = null
 
     private val communicationAttributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -62,23 +71,130 @@ class AndroidCallAudio(context: Context) : CallAudio {
         refreshRoutes()
     }
 
-    internal fun beforePlayback(): Unit {
-        val manager = audioManager
+    internal suspend fun beforePlayback(): Unit {
+        val manager = audioManager ?: throw VoiceFailure(CALL_AUDIO_INACTIVE_ERROR)
         val acquisitionId = activeAcquisitionId
-        if (manager == null || acquisitionId == 0L || focusRequest == null || !isCurrent(acquisitionId)) {
-            throw VoiceFailure("Call audio is no longer active. Start the call again.")
+        if (acquisitionId == 0L || focusRequest == null || !isCurrent(acquisitionId)) {
+            throw VoiceFailure(CALL_AUDIO_INACTIVE_ERROR)
+        }
+        if (routeWaiter != null) throw VoiceFailure(ROUTE_SWITCH_FAILED_ERROR)
+        val waiter = PlaybackRouteWaiter()
+        routeWaiter = waiter
+        try {
+            val ready = waiter.reconcile(playbackRouteAccess(manager, acquisitionId))
+            trackActualExternal(ready.actual)
+        } finally {
+            if (routeWaiter === waiter) routeWaiter = null
+        }
+    }
+
+    private fun playbackRouteAccess(
+        manager: AudioManager,
+        acquisitionId: Long,
+        bluetoothHeadsetTargetId: Int? = null,
+    ): PlaybackRouteAccess = object : PlaybackRouteAccess {
+        override fun snapshot(awaitingTarget: AudioRoute?): PlaybackRouteSnapshot =
+            readPlaybackRouteSnapshot(
+                manager = manager,
+                acquisitionId = acquisitionId,
+                awaitingTarget = awaitingTarget,
+                bluetoothHeadsetTargetId = bluetoothHeadsetTargetId,
+            )
+
+        override fun requestSwitch(target: AudioRoute): RouteSwitchResult =
+            requestPlaybackRouteSwitch(manager, target)
+
+        override fun clearBuiltInRoute(): Boolean {
+            _selected.value = null
+            selectedExternal = false
+            val cleared = clearRouteDevice(manager)
+            defaultRouteResetPending = !cleared
+            return cleared
+        }
+    }
+
+    private suspend fun confirmBluetoothFallback(
+        acquisitionId: Long,
+        target: AudioRoute,
+    ) {
+        val manager = audioManager ?: throw VoiceFailure(CALL_AUDIO_INACTIVE_ERROR)
+        if (!isCurrent(acquisitionId) || focusRequest == null) {
+            throw VoiceFailure(CALL_AUDIO_INACTIVE_ERROR)
+        }
+        if (routeWaiter != null) throw VoiceFailure(ROUTE_SWITCH_FAILED_ERROR)
+        val waiter = PlaybackRouteWaiter()
+        routeWaiter = waiter
+        try {
+            val ready = waiter.reconcilePinned(
+                playbackRouteAccess(manager, acquisitionId, target.id),
+                target,
+            )
+            trackActualExternal(ready.actual)
+        } finally {
+            if (routeWaiter === waiter) routeWaiter = null
+        }
+    }
+
+    private fun readPlaybackRouteSnapshot(
+        manager: AudioManager,
+        acquisitionId: Long,
+        awaitingTarget: AudioRoute?,
+        bluetoothHeadsetTargetId: Int? = null,
+    ): PlaybackRouteSnapshot {
+        if (activeAcquisitionId != acquisitionId || focusRequest == null ||
+            !isCurrent(acquisitionId)
+        ) {
+            throw VoiceFailure(CALL_AUDIO_INACTIVE_ERROR)
         }
         if (runCatching { manager.isMicrophoneMute }.getOrDefault(true)) {
             throw VoiceFailure(MICROPHONE_MUTED_MESSAGE)
         }
+        val frameworkIdle = checkAndRestorePlaybackMode(manager)
+        if (defaultRouteResetPending) {
+            if (_selected.value == null && !clearRouteDevice(manager)) {
+                throw VoiceFailure("Call audio couldn't reset to the default route. Try again.")
+            }
+            defaultRouteResetPending = false
+        }
+        val actual = currentRouteDevice(manager)
+        val preference = currentPreference()
+        val activeExternal = activeExternalDeviceId
+        val needsAvailability = bluetoothHeadsetTargetId != null ||
+            needsPlaybackAvailability(
+                preference, actual, activeExternal, frameworkIdle, awaitingTarget
+            )
+        val availableDevices = if (needsAvailability) {
+            availableCommunicationDevices(manager)
+        } else {
+            null
+        }
+        var available = availableDevices?.map { it.toAudioRoute() }
+        if (bluetoothHeadsetTargetId != null &&
+            availableDevices?.any {
+                it.id == bluetoothHeadsetTargetId && isBluetoothHeadsetDeviceType(it.type)
+            } != true
+        ) {
+            available = available?.filterNot { it.id == bluetoothHeadsetTargetId }
+        }
+        return PlaybackRouteSnapshot(
+            preference = preference,
+            actual = actual,
+            activeExternalId = activeExternal,
+            frameworkIdle = frameworkIdle,
+            available = available,
+        )
+    }
+
+    private fun checkAndRestorePlaybackMode(manager: AudioManager): Boolean {
         val mode = runCatching { manager.mode }.getOrElse {
             throw VoiceFailure("Call audio couldn't check the call audio mode. Try again.")
         }
         val frameworkIdle = when {
             mode == AudioManager.MODE_IN_COMMUNICATION -> false
             mode == AudioManager.MODE_NORMAL -> true
-            isTelephonyOrCallMode(mode) ->
-                throw VoiceFailure("Call audio is unavailable during a phone call. End it and try again.")
+            isTelephonyOrCallMode(mode) -> throw VoiceFailure(
+                "Call audio is unavailable during a phone call. End it and try again."
+            )
             else -> throw VoiceFailure("Call audio mode was changed by the system. Try again.")
         }
         if (frameworkIdle) {
@@ -96,63 +212,22 @@ class AndroidCallAudio(context: Context) : CallAudio {
                 throw VoiceFailure(message)
             }
         }
-        if (defaultRouteResetPending) {
-            if (_selected.value == null && !clearRouteDevice(manager)) {
-                throw VoiceFailure("Call audio couldn't reset to the default route. Try again.")
-            }
-            defaultRouteResetPending = false
-        }
-        val actual = currentRouteDevice(manager)
-        val preference = currentPreference()
-        val activeExternal = activeExternalDeviceId
-        val needsAvailability = needsPlaybackAvailability(
-            preference, actual, activeExternal, frameworkIdle
-        )
-        val availableDevices = if (needsAvailability) {
-            availableCommunicationDevices(manager)
+        return frameworkIdle
+    }
+
+    private fun requestPlaybackRouteSwitch(
+        manager: AudioManager,
+        target: AudioRoute,
+    ): RouteSwitchResult {
+        val device = availableCommunicationDevices(manager)
+            ?.firstOrNull { it.id == target.id }
+            ?: return RouteSwitchResult.UNAVAILABLE
+        val accepted = runCatching { manager.setCommunicationDevice(device) }
+            .getOrDefault(false)
+        return if (accepted) {
+            RouteSwitchResult.ACCEPTED
         } else {
-            null
-        }
-        val decision = CallAudioRoutePolicy.playbackRoute(
-            preference = preference,
-            actual = actual,
-            activeExternalId = activeExternal,
-            frameworkIdle = frameworkIdle,
-            available = availableDevices?.map { it.toAudioRoute() },
-        )
-        when (decision) {
-            RouteAction.Ready -> trackActualExternal(actual)
-            is RouteAction.Select -> {
-                val target = availableDevices?.firstOrNull { it.id == decision.route.id }
-                    ?: throw VoiceFailure(
-                        "The selected audio route isn't available. Choose another route and try again."
-                    )
-                val accepted = runCatching { manager.setCommunicationDevice(target) }.getOrDefault(false)
-                val applied = if (accepted) currentRouteDevice(manager) else null
-                if (!accepted || applied?.id != target.id) {
-                    throw VoiceFailure("Call audio couldn't switch to the selected audio route. Try again.")
-                }
-                selectedExternal = decision.route.kind == AudioRouteKind.EXTERNAL
-                trackActualExternal(applied)
-            }
-            RouteAction.ClearBuiltIn -> {
-                _selected.value = null
-                selectedExternal = false
-                val cleared = clearRouteDevice(manager)
-                defaultRouteResetPending = !cleared
-                if (!cleared) {
-                    throw VoiceFailure("Call audio couldn't reset to the default route. Try again.")
-                }
-                trackActualExternal(actual)
-            }
-            RouteAction.FailExternalLost -> {
-                throw VoiceFailure("The active audio device was lost. Start the call again.")
-            }
-            RouteAction.FailUnavailable -> {
-                throw VoiceFailure(
-                    "The selected audio route isn't available. Choose another route and try again."
-                )
-            }
+            RouteSwitchResult.REJECTED
         }
     }
 
@@ -161,8 +236,10 @@ class AndroidCallAudio(context: Context) : CallAudio {
         actual: AudioRoute?,
         activeExternalId: Int?,
         frameworkIdle: Boolean,
+        awaitingTarget: AudioRoute?,
     ): Boolean =
-        (preference != null && actual?.id != preference.id) ||
+        awaitingTarget != null ||
+            (preference != null && actual?.id != preference.id) ||
             (activeExternalId != null && actual?.id != activeExternalId &&
                 (actual?.kind == AudioRouteKind.EXTERNAL ||
                     (frameworkIdle && preference?.kind == AudioRouteKind.EXTERNAL)))
@@ -176,6 +253,7 @@ class AndroidCallAudio(context: Context) : CallAudio {
     }
 
     private fun acquireInternal(onLost: () -> Unit, onPause: () -> Unit) {
+        cancelRouteWait()
         if (acquired) releaseInternal()
         val manager = audioManager ?: throw VoiceFailure(
             "Call audio isn't available on this device."
@@ -241,7 +319,10 @@ class AndroidCallAudio(context: Context) : CallAudio {
 
             val callback = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                    if (isCurrent(acquisitionId)) refreshRoutes()
+                    if (isCurrent(acquisitionId)) {
+                        refreshRoutes()
+                        scheduleRouteWake()
+                    }
                 }
 
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
@@ -258,10 +339,12 @@ class AndroidCallAudio(context: Context) : CallAudio {
             manager.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
 
             val modeListener = AudioManager.OnModeChangedListener { changedMode ->
-                if (modeChangedListener != null && isCurrent(acquisitionId) &&
-                    isTelephonyOrCallMode(changedMode)
-                ) {
-                    handlePause(acquisitionId)
+                if (modeChangedListener != null && isCurrent(acquisitionId)) {
+                    if (isTelephonyOrCallMode(changedMode)) {
+                        handlePause(acquisitionId)
+                    } else {
+                        scheduleRouteWake()
+                    }
                 }
             }
             modeChangedListener = modeListener
@@ -338,6 +421,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
                 else -> null
             }
             refreshRoutes()
+            routeWaiter?.onManualSelection(null)
+            scheduleRouteWake()
             return true
         }
 
@@ -362,6 +447,8 @@ class AndroidCallAudio(context: Context) : CallAudio {
             return false
         }
         defaultRouteResetPending = false
+        routeWaiter?.onManualSelection(device.toAudioRoute())
+        scheduleRouteWake()
         return true
     }
 
@@ -370,6 +457,7 @@ class AndroidCallAudio(context: Context) : CallAudio {
     }
 
     private fun releaseInternal() {
+        cancelRouteWait()
         val hadResources = acquired || focusRequest != null || deviceCallback != null ||
             communicationDeviceListener != null || modeOwned ||
             modeChangedListener != null || microphoneMuteReceiver != null
@@ -441,6 +529,7 @@ class AndroidCallAudio(context: Context) : CallAudio {
         }
         if (activeRemoved) activeExternalDeviceId = null
         refreshRoutes()
+        scheduleRouteWake()
     }
 
     private fun handleCommunicationDeviceChanged(acquisitionId: Long) {
@@ -448,28 +537,82 @@ class AndroidCallAudio(context: Context) : CallAudio {
         val manager = audioManager ?: return
         val devices = availableCommunicationDevices(manager)
         val actual = currentRouteDevice(manager)
-        val frameworkIdle = try {
-            manager.mode == AudioManager.MODE_NORMAL
-        } catch (_: Exception) {
-            false
+        val mode = runCatching { manager.mode }.getOrNull()
+        val frameworkIdle = mode == AudioManager.MODE_NORMAL
+        val preference = currentPreference()
+        val availableRoutes = devices?.map { it.toAudioRoute() }
+        val waiter = routeWaiter
+        val switchTargetId = waiter?.switchTargetIdFor(preference)
+        val fallback = onBluetoothFallback
+        val explicitFallback = CallAudioRoutePolicy.explicitExternalFallback(preference, actual)
+        var microphoneMuted = false
+        if (explicitFallback != null) {
+            microphoneMuted = runCatching { manager.isMicrophoneMute }.getOrDefault(true)
+            if (microphoneMuted || (mode != null && isTelephonyOrCallMode(mode))) {
+                handlePause(acquisitionId)
+                return
+            }
+        }
+        val targetIsBluetoothHeadset = preference?.id?.let { id ->
+            devices?.any { it.id == id && isBluetoothHeadsetDeviceType(it.type) }
+        } == true
+        if (waiter == null && fallback != null && mode != null &&
+            !isTelephonyOrCallMode(mode) && focusRequest != null && !microphoneMuted
+        ) {
+            val fallbackTarget = CallAudioRoutePolicy.bluetoothFallbackTarget(
+                preference = preference,
+                activeExternalId = activeExternalDeviceId,
+                actual = actual,
+                available = availableRoutes,
+                targetIsBluetoothHeadset = targetIsBluetoothHeadset,
+            )
+            if (fallbackTarget != null) {
+                val handled = fallback {
+                    confirmBluetoothFallback(acquisitionId, fallbackTarget)
+                }
+                if (handled) return
+            } else if (
+                CallAudioRoutePolicy.missingAvailabilityFallbackTarget(
+                    preference = preference,
+                    actual = actual,
+                    available = availableRoutes,
+                ) != null
+            ) {
+                val handled = fallback {
+                    throw VoiceFailure(ACTIVE_AUDIO_DEVICE_LOST_ERROR)
+                }
+                if (handled) return
+            }
         }
         val decision = CallAudioRoutePolicy.externalRoute(
-            preference = currentPreference(),
+            preference = preference,
             previousExternalId = activeExternalDeviceId,
             actual = actual,
             frameworkIdle = frameworkIdle,
-            available = devices?.map { it.toAudioRoute() },
+            available = availableRoutes,
+            switchTargetId = switchTargetId,
         )
-        val newActiveExternal = actual?.takeIf { it.kind == AudioRouteKind.EXTERNAL }?.id
-        activeExternalDeviceId = newActiveExternal
         if (decision == RouteAction.FailExternalLost) {
             handleLoss(acquisitionId)
             return
         }
+        val transientSwitch = CallAudioRoutePolicy.transientSwitchFallback(
+            preference = preference,
+            switchTargetId = switchTargetId,
+            actual = actual,
+            available = availableRoutes,
+        )
+        activeExternalDeviceId = when {
+            actual?.kind == AudioRouteKind.EXTERNAL -> actual.id
+            transientSwitch -> activeExternalDeviceId
+            else -> null
+        }
         if (devices != null) applyRoutes(devices)
+        scheduleRouteWake()
     }
 
     private fun restoreResources(clearDevice: Boolean) {
+        cancelRouteWait()
         val manager = audioManager
 
         val callback = deviceCallback
@@ -581,6 +724,18 @@ class AndroidCallAudio(context: Context) : CallAudio {
     private fun isCurrent(acquisitionId: Long): Boolean =
         acquired && !lossHandled && activeAcquisitionId == acquisitionId
 
+    private fun scheduleRouteWake() {
+        val waiter = routeWaiter ?: return
+        mainHandler.post { waiter.wake() }
+    }
+
+    private fun cancelRouteWait() {
+        val waiter = routeWaiter ?: return
+        routeWaiter = null
+        waiter.cancel(wakeNow = false)
+        mainHandler.post { waiter.wake() }
+    }
+
     private fun refreshRoutes() {
         val manager = audioManager
         if (manager == null) {
@@ -670,6 +825,12 @@ class AndroidCallAudio(context: Context) : CallAudio {
         AudioDeviceInfo.TYPE_HDMI_EARC -> "HDMI audio"
         AudioDeviceInfo.TYPE_HEARING_AID -> "Hearing aid"
         else -> "Audio device"
+    }
+
+    private fun isBluetoothHeadsetDeviceType(type: Int): Boolean = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLE_HEADSET -> true
+        else -> false
     }
 
     private fun isExternalDeviceType(type: Int): Boolean = when (type) {

@@ -6,6 +6,14 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import com.smithofbits.voxsmith.core.VoiceFailure
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * App-owned playback for one synthesized offline reply.
@@ -23,8 +31,9 @@ import com.smithofbits.voxsmith.core.VoiceFailure
 internal class ReplyPlayback(
     private val attributes: AudioAttributes,
     private val onStarted: () -> Unit = {},
-    private val beforePlayback: () -> Unit = {},
+    private val beforePlayback: suspend () -> Unit = {},
 ) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var sink: ParcelFileDescriptor? = null
     private var player: MediaPlayer? = null
     private var onCompleted: (() -> Unit)? = null
@@ -32,7 +41,11 @@ internal class ReplyPlayback(
     private var started = false
     private var playbackStarted = false
     private var pausedForInterruption = false
+    private var gateAction: GateAction? = null
+    private var bluetoothRecoveryUsed = false
     private var released = false
+
+    private enum class GateAction { START, RESUME, RECOVER_BLUETOOTH }
 
     /**
      * Creates this reply's anonymous RAM-backed sink. The raw memfd descriptor is closed in
@@ -48,8 +61,9 @@ internal class ReplyPlayback(
     /**
      * Starts playback from the sink after TTS synthesis completes. Exactly one completion or
      * failure callback is delivered on the main thread unless [release] supersedes it first.
-     * [beforePlayback] runs immediately before `MediaPlayer.start()` for route checks, and
-     * [onStarted] runs after `MediaPlayer.start()` succeeds.
+     * [beforePlayback] runs on a main-immediate coroutine immediately before `MediaPlayer.start()`
+     * for route checks; a delayed confirmation is cancelled by [release], and [onStarted] runs
+     * after `MediaPlayer.start()` succeeds.
      */
     fun start(onCompleted: () -> Unit, onFailed: (VoiceFailure) -> Unit) {
         if (released || started) return
@@ -86,11 +100,13 @@ internal class ReplyPlayback(
 
     /**
      * Pauses the real player for interruption monitoring. Returns false before playback has
-     * actually started, after completion or release, or when the player refuses to pause.
-     * Repeated pauses while already paused are idempotent successes.
+     * actually started, after completion or release, while a route gate is pending (so a new
+     * pause cannot race a resume or recovery), or when the player refuses to pause. Repeated
+     * pauses while already paused are idempotent successes.
      */
     fun pauseForInterruption(): Boolean {
         if (released || !playbackStarted) return false
+        if (gateAction != null) return false
         if (pausedForInterruption) return true
         val current = player ?: return false
         return try {
@@ -105,35 +121,64 @@ internal class ReplyPlayback(
 
     /**
      * Resumes the same paused player after an interruption. Never restarts completed or
-     * released audio and never invokes [onStarted] again. [beforePlayback] runs first so an
-     * idle communication mode/route is reasserted, and the current player is rechecked before
-     * resuming. If the player cannot resume, it fails visibly instead of leaving playback
-     * waiting indefinitely.
+     * released audio and never invokes [onStarted] again. [beforePlayback] runs first on a
+     * main-immediate coroutine so an idle communication mode/route is reasserted, and the
+     * current player is rechecked before resuming. Returns true for immediate success or when a
+     * delayed route confirmation was accepted; duplicate calls while waiting return true without
+     * starting another request. A real failure is delivered once through `onFailed` and closes
+     * the player and sink. If the player cannot resume, it fails visibly instead of leaving
+     * playback waiting indefinitely.
      */
     fun resumeAfterInterruption(): Boolean {
         if (released || !playbackStarted || !pausedForInterruption) return false
+        if (gateAction == GateAction.RESUME) return true
+        if (gateAction != null) return false
         val current = player
         if (current == null) {
             pausedForInterruption = false
             fail(VoiceFailure(PLAYBACK_ERROR))
             return false
         }
-        return try {
-            beforePlayback()
-            if (released) return false
-            if (!pausedForInterruption || player !== current) {
-                pausedForInterruption = false
-                fail(VoiceFailure(PLAYBACK_ERROR))
-                return false
+        launchGuardedPlayback(current, GateAction.RESUME, beforePlayback)
+        return !released
+    }
+
+    /**
+     * Handles one explicit Bluetooth route fallback for this active playback: pauses the real
+     * player immediately, runs [confirm] inline on the main-immediate gate (never the normal
+     * [beforePlayback] check), and resumes the same player once if confirmation succeeds. A
+     * repeated attempt, unsafe state, failed pause, or confirmation failure releases playback
+     * with a route-specific failure. Returns false only when there is no active playback.
+     */
+    fun recoverBluetoothPlayback(
+        allowRecovery: Boolean = true,
+        confirm: suspend () -> Unit,
+    ): Boolean {
+        if (released || !playbackStarted) return false
+        if (!allowRecovery || bluetoothRecoveryUsed || gateAction != null || pausedForInterruption) {
+            return failRouteRecovery()
+        }
+        val current = player ?: return failRouteRecovery()
+        val paused = try {
+            if (!current.isPlaying) {
+                false
+            } else {
+                current.pause()
+                true
             }
-            current.start()
-            pausedForInterruption = false
-            true
-        } catch (e: Exception) {
-            pausedForInterruption = false
-            fail(e as? VoiceFailure ?: VoiceFailure(PLAYBACK_ERROR))
+        } catch (_: Exception) {
             false
         }
+        if (!paused) return failRouteRecovery()
+        bluetoothRecoveryUsed = true
+        pausedForInterruption = true
+        launchGuardedPlayback(current, GateAction.RECOVER_BLUETOOTH, confirm)
+        return true
+    }
+
+    private fun failRouteRecovery(): Boolean {
+        fail(gateFailure(GateAction.RECOVER_BLUETOOTH))
+        return true
     }
 
     /** Real player position in ms after playback started; null when unavailable or released. */
@@ -168,9 +213,11 @@ internal class ReplyPlayback(
     fun release() {
         if (released) return
         released = true
+        gateAction = null
         pausedForInterruption = false
         onCompleted = null
         onFailed = null
+        scope.cancel()
         player?.let { runCatching { it.release() } }
         player = null
         sink?.let { runCatching { it.close() } }
@@ -179,16 +226,67 @@ internal class ReplyPlayback(
 
     private fun handlePrepared(mp: MediaPlayer) {
         val currentPlayer = player
-        if (released || playbackStarted || currentPlayer == null || currentPlayer !== mp) return
-        try {
-            beforePlayback()
-            if (released || playbackStarted || player !== currentPlayer) return
-            currentPlayer.start()
-            playbackStarted = true
-            onStarted()
-        } catch (e: Exception) {
-            fail(e as? VoiceFailure ?: VoiceFailure(PLAYBACK_START_ERROR))
+        if (released || playbackStarted || gateAction != null || currentPlayer == null || currentPlayer !== mp) return
+        launchGuardedPlayback(currentPlayer, GateAction.START, beforePlayback)
+    }
+
+    private fun launchGuardedPlayback(
+        current: MediaPlayer,
+        action: GateAction,
+        gate: suspend () -> Unit,
+    ) {
+        gateAction = action
+        // UNDISPATCHED starts inline on main even inside an active Main.immediate event loop,
+        // so immediate success/failure is observable synchronously; later resumption stays Main.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                gate()
+            } catch (_: CancellationException) {
+                gateAction = null
+                if (!released && isActive) {
+                    if (action != GateAction.START) pausedForInterruption = false
+                    fail(gateFailure(action))
+                }
+                return@launch
+            } catch (e: Exception) {
+                gateAction = null
+                if (action != GateAction.START) pausedForInterruption = false
+                fail(e as? VoiceFailure ?: gateFailure(action))
+                return@launch
+            }
+            gateAction = null
+            if (released) return@launch
+            when (action) {
+                GateAction.START ->
+                    if (playbackStarted || player !== current) return@launch
+                GateAction.RESUME, GateAction.RECOVER_BLUETOOTH ->
+                    if (!playbackStarted || !pausedForInterruption || player !== current) {
+                        pausedForInterruption = false
+                        fail(gateFailure(action))
+                        return@launch
+                    }
+            }
+            try {
+                current.start()
+                when (action) {
+                    GateAction.START -> {
+                        playbackStarted = true
+                        onStarted()
+                    }
+                    GateAction.RESUME, GateAction.RECOVER_BLUETOOTH ->
+                        pausedForInterruption = false
+                }
+            } catch (e: Exception) {
+                if (action != GateAction.START) pausedForInterruption = false
+                fail(e as? VoiceFailure ?: gateFailure(action))
+            }
         }
+    }
+
+    private fun gateFailure(action: GateAction): VoiceFailure = when (action) {
+        GateAction.START -> VoiceFailure(PLAYBACK_START_ERROR)
+        GateAction.RESUME -> VoiceFailure(PLAYBACK_ERROR)
+        GateAction.RECOVER_BLUETOOTH -> VoiceFailure(SELECTED_ROUTE_UNAVAILABLE_ERROR)
     }
 
     private fun handleCompletion(mp: MediaPlayer) {

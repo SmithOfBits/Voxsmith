@@ -13,9 +13,12 @@ import com.smithofbits.voxsmith.core.VoiceFailure
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -206,6 +209,11 @@ class InterruptionPlaybackTest {
             run = started
             assertFalse("Pre-start pause must fail", pause(inst, started.playback))
             assertFalse("Pre-start resume must fail", resume(inst, started.playback))
+            assertFalse("Pre-start recovery must be unavailable", onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    throw AssertionError("Pre-start confirmation must not run")
+                }
+            })
             assertNull("Pre-start position must be unavailable", positionMs(inst, started.playback))
             val source = onMain(inst) { started.playback.referenceSource() }
             assertNull("Pre-start reference source must be unavailable", source)
@@ -224,11 +232,418 @@ class InterruptionPlaybackTest {
             assertEquals("Released playback must not fail", 0, probe.failedCount.get())
             assertFalse("Released playback cannot pause", pause(inst, started.playback))
             assertFalse("Released playback cannot resume", resume(inst, started.playback))
+            assertFalse("Released playback cannot recover", onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    throw AssertionError("Released confirmation must not run")
+                }
+            })
             assertNull("Released playback has no position", positionMs(inst, started.playback))
             val late = onMain(inst) { started.playback.referenceSource() }
             assertNull("Released playback has no reference source", late)
             late?.close()
         } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun delayedResumeWaitsForRouteConfirmationWithoutDuplicateRequestOrPauseSuccess() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val enteredResume = AtomicBoolean()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3) { count ->
+                if (count >= 2) {
+                    enteredResume.set(true)
+                    gate.await()
+                }
+            }
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("Pause should succeed", pause(inst, started.playback))
+            val pausedAt = requireNotNull(positionMs(inst, started.playback))
+            assertTrue("Resume request should be accepted while waiting", resume(inst, started.playback))
+            assertTrue("Resume route check should wait", waitUntil(inst, 2_000) { enteredResume.get() })
+            assertEquals("Initial and pending resume route checks", 2, probe.beforePlaybackCount.get())
+            assertEquals("Resume must not duplicate start callback", 1, probe.startedCount.get())
+            assertFalse("New pause must be refused while resume is pending", pause(inst, started.playback))
+            assertTrue("Duplicate pending resume should be accepted without a new check",
+                resume(inst, started.playback))
+            assertEquals("Duplicate resume must not recheck route", 2, probe.beforePlaybackCount.get())
+            assertFalse("Pending resume must not start or fail early", waitUntil(inst, 250) {
+                probe.failedCount.get() > 0 || probe.startedCount.get() > 1
+            })
+            val stillPaused = requireNotNull(positionMs(inst, started.playback))
+            assertTrue(
+                "Pending resume must stay paused from $pausedAt to $stillPaused",
+                kotlin.math.abs(stillPaused - pausedAt) <= 100,
+            )
+            gate.complete(Unit)
+            assertTrue("Resume must continue from paused position", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) > pausedAt || probe.failedCount.get() > 0
+            })
+            assertEquals("Resume should not fail", 0, probe.failedCount.get())
+            assertEquals("Resume must not rerun route check", 2, probe.beforePlaybackCount.get())
+            assertEquals("Resume must keep a single start callback", 1, probe.startedCount.get())
+            assertTrue("Resumed playback should complete", waitUntil(inst, 6_000) {
+                probe.completedCount.get() > 0 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            assertNull(probe.failed.get())
+            assertEquals("Completion should be delivered once", 1, probe.completedCount.get())
+            assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun delayedResumeFailureAfterSuspensionFailsOnceAndReleasesSink() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val enteredResume = AtomicBoolean()
+        val routeFailure = VoiceFailure("Delayed route lost")
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3) { count ->
+                if (count >= 2) {
+                    enteredResume.set(true)
+                    gate.await()
+                    throw routeFailure
+                }
+            }
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("Pause should succeed", pause(inst, started.playback))
+            assertTrue("Resume request should be accepted while waiting", resume(inst, started.playback))
+            assertTrue("Resume route check should wait", waitUntil(inst, 2_000) { enteredResume.get() })
+            assertEquals("Pending resume must not fail early", 0, probe.failedCount.get())
+            assertFalse("New pause must be refused while resume is pending", pause(inst, started.playback))
+            gate.complete(Unit)
+            assertTrue("Delayed resume failure should arrive", waitUntil(inst, 5_000) {
+                probe.failedCount.get() > 0 || probe.completedCount.get() > 0
+            })
+            assertEquals("Failure should be delivered once", 1, probe.failedCount.get())
+            assertSame("Route failure should be preserved", routeFailure, probe.failed.get())
+            assertEquals("Failed resume must not complete", 0, probe.completedCount.get())
+            assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertFalse("Failed playback sink should close", started.fd.valid())
+            assertNull("Failed playback releases position", positionMs(inst, started.playback))
+            val source = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Failed playback releases reference source", source)
+            source?.close()
+            assertFalse("Failed playback cannot resume", resume(inst, started.playback))
+            assertFalse("Failed playback cannot pause", pause(inst, started.playback))
+            Thread.sleep(150)
+            assertEquals("Failure must not be delivered twice", 1, probe.failedCount.get())
+            assertEquals("Route check must stay single", 2, probe.beforePlaybackCount.get())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun bluetoothFallbackRecoveryPausesImmediatelyThenResumesSamePlayerOnce() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val confirmCalls = AtomicInteger()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            val handled = onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    confirmCalls.incrementAndGet()
+                    gate.await()
+                }
+            }
+            assertTrue("Active playback fallback should be handled", handled)
+            assertEquals("Confirmation should start inline once", 1, confirmCalls.get())
+            assertEquals("Recovery must not run normal beforePlayback", 1, probe.beforePlaybackCount.get())
+            assertEquals("Recovery must not repeat start callback", 1, probe.startedCount.get())
+            val pausedAt = requireNotNull(positionMs(inst, started.playback))
+            assertFalse("New pause must be refused during recovery", pause(inst, started.playback))
+            assertFalse("Interruption resume must not interfere with recovery",
+                resume(inst, started.playback))
+            assertFalse("Pending recovery must not complete or fail early", waitUntil(inst, 250) {
+                probe.failedCount.get() > 0 || probe.completedCount.get() > 0 ||
+                    probe.startedCount.get() > 1
+            })
+            val stillPaused = requireNotNull(positionMs(inst, started.playback))
+            assertTrue(
+                "Recovery must pause immediately from $pausedAt to $stillPaused",
+                kotlin.math.abs(stillPaused - pausedAt) <= 100,
+            )
+            gate.complete(Unit)
+            assertTrue("Recovery must resume the same player", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) > pausedAt || probe.failedCount.get() > 0
+            })
+            assertEquals("Recovery should not fail", 0, probe.failedCount.get())
+            assertEquals("Confirmation should stay single", 1, confirmCalls.get())
+            assertEquals("Resume must not rerun normal beforePlayback", 1, probe.beforePlaybackCount.get())
+            assertEquals("Recovery must keep one start callback", 1, probe.startedCount.get())
+            assertTrue("Recovered playback should complete", waitUntil(inst, 6_000) {
+                probe.completedCount.get() > 0 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            assertNull(probe.failed.get())
+            assertEquals("Completion should be delivered once", 1, probe.completedCount.get())
+            assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertFalse("Completed playback should close sink", started.fd.valid())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun bluetoothFallbackRecoveryFailureFailsOnceAndReleasesPlayer() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val confirmCalls = AtomicInteger()
+        val routeFailure = VoiceFailure(ROUTE_SWITCH_FAILED_ERROR)
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            val handled = onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    confirmCalls.incrementAndGet()
+                    gate.await()
+                    throw routeFailure
+                }
+            }
+            assertTrue("Active playback fallback should be handled", handled)
+            assertEquals("Confirmation should wait once", 1, confirmCalls.get())
+            assertEquals("Pending recovery must not fail early", 0, probe.failedCount.get())
+            gate.complete(Unit)
+            assertTrue("Delayed recovery failure should arrive", waitUntil(inst, 5_000) {
+                probe.failedCount.get() > 0 || probe.completedCount.get() > 0
+            })
+            assertEquals("Failure should be delivered once", 1, probe.failedCount.get())
+            assertSame("Route failure should be preserved", routeFailure, probe.failed.get())
+            assertEquals("Failed recovery must not complete", 0, probe.completedCount.get())
+            assertEquals("Failed recovery must not run normal beforePlayback", 1,
+                probe.beforePlaybackCount.get())
+            assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertFalse("Failed recovery should close sink", started.fd.valid())
+            assertNull("Failed recovery releases position", positionMs(inst, started.playback))
+            val source = onMain(inst) { started.playback.referenceSource() }
+            assertNull("Failed recovery releases reference source", source)
+            source?.close()
+            assertFalse("Failed recovery cannot resume", resume(inst, started.playback))
+            assertFalse("Failed recovery cannot pause", pause(inst, started.playback))
+            Thread.sleep(150)
+            assertEquals("Failure must not be delivered twice", 1, probe.failedCount.get())
+            assertEquals("Confirmation must not rerun", 1, confirmCalls.get())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun releaseDuringBluetoothFallbackRecoveryCancelsConfirmWithoutCallbacks() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val confirmCalls = AtomicInteger()
+        val confirmCancelled = AtomicBoolean()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            val handled = onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    confirmCalls.incrementAndGet()
+                    try {
+                        gate.await()
+                    } catch (e: CancellationException) {
+                        confirmCancelled.set(true)
+                        throw e
+                    }
+                }
+            }
+            assertTrue("Active playback fallback should be handled", handled)
+            assertTrue("Confirmation should wait", waitUntil(inst, 2_000) { confirmCalls.get() == 1 })
+            onMain(inst) { started.playback.release() }
+            assertFalse("Released sink should close", started.fd.valid())
+            assertTrue("Pending confirmation should be canceled",
+                waitUntil(inst, 1_000) { confirmCancelled.get() })
+            gate.complete(Unit)
+            Thread.sleep(200)
+            inst.waitForIdleSync()
+            assertNull("Released recovery must not fail", probe.failed.get())
+            assertEquals("Released recovery must not fail", 0, probe.failedCount.get())
+            assertEquals("Released recovery must not complete", 0, probe.completedCount.get())
+            assertEquals("Released recovery must not restart", 1, probe.startedCount.get())
+            assertEquals("Confirmation must not rerun", 1, confirmCalls.get())
+            assertNull("Released playback has no position", positionMs(inst, started.playback))
+            assertFalse("Released playback cannot resume", resume(inst, started.playback))
+            assertFalse("Released playback cannot pause", pause(inst, started.playback))
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun repeatBluetoothFallbackFailsClosedWithoutSecondRecovery() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val secondConfirmCalls = AtomicInteger()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("First recovery should be handled", onMain(inst) {
+                started.playback.recoverBluetoothPlayback { gate.await() }
+            })
+            val pausedAt = requireNotNull(positionMs(inst, started.playback))
+            gate.complete(Unit)
+            assertTrue("First recovery should resume", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) > pausedAt || probe.failedCount.get() > 0
+            })
+            assertEquals("First recovery should not fail", 0, probe.failedCount.get())
+            assertTrue("Repeat fallback should be handled as fail-closed", onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    secondConfirmCalls.incrementAndGet()
+                }
+            })
+            assertEquals("Repeat fallback must not run confirmation", 0, secondConfirmCalls.get())
+            assertEquals("Repeat fallback should fail once", 1, probe.failedCount.get())
+            assertEquals("Route-specific failure expected",
+                SELECTED_ROUTE_UNAVAILABLE_ERROR, probe.failed.get()?.message)
+            assertEquals("Repeat fallback must not complete", 0, probe.completedCount.get())
+            assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertFalse("Repeat fallback should close sink", started.fd.valid())
+            assertNull("Repeat fallback releases position", positionMs(inst, started.playback))
+            Thread.sleep(150)
+            assertEquals("Repeat failure must not duplicate", 1, probe.failedCount.get())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun bluetoothFallbackWhileInterruptionPausedFailsClosedWithoutResume() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val confirmCalls = AtomicInteger()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3)
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("Natural/user pause should succeed", pause(inst, started.playback))
+            assertTrue("Fallback while paused should be handled as fail-closed", onMain(inst) {
+                started.playback.recoverBluetoothPlayback {
+                    confirmCalls.incrementAndGet()
+                }
+            })
+            assertEquals("Paused playback must not run confirmation", 0, confirmCalls.get())
+            assertEquals("Paused fallback should fail once", 1, probe.failedCount.get())
+            assertEquals("Route-specific failure expected",
+                SELECTED_ROUTE_UNAVAILABLE_ERROR, probe.failed.get()?.message)
+            assertEquals("Paused fallback must not complete", 0, probe.completedCount.get())
+            assertEquals("Paused fallback must not resume start callback", 1, probe.startedCount.get())
+            assertFalse("Paused fallback should close sink", started.fd.valid())
+            assertNull("Paused fallback releases position", positionMs(inst, started.playback))
+            Thread.sleep(150)
+            assertEquals("Paused fallback must not resume audio", 1, probe.failedCount.get())
+        } finally {
+            cleanup(inst, run)
+        }
+    }
+
+    @Test
+    fun releaseWhileResumeAwaitsRouteConfirmationNeverStartsOrFails() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val enteredResume = AtomicBoolean()
+        var run: Started? = null
+        try {
+            val started = startPlayback(inst, probe, seconds = 3) { count ->
+                if (count >= 2) {
+                    enteredResume.set(true)
+                    gate.await()
+                }
+            }
+            run = started
+            assertTrue("Playback should start", waitUntil(inst, 5_000) {
+                probe.startedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertTrue("Playback should advance", waitUntil(inst, 2_000) {
+                (positionMs(inst, started.playback) ?: -1) >= 150
+            })
+            assertTrue("Pause should succeed", pause(inst, started.playback))
+            assertTrue("Resume request should be accepted while waiting", resume(inst, started.playback))
+            assertTrue("Resume route check should wait", waitUntil(inst, 2_000) { enteredResume.get() })
+            onMain(inst) { started.playback.release() }
+            assertFalse("Released sink should close", started.fd.valid())
+            gate.complete(Unit)
+            Thread.sleep(200)
+            inst.waitForIdleSync()
+            assertNull("Released pending resume must not fail", probe.failed.get())
+            assertEquals("Released pending resume must not fail", 0, probe.failedCount.get())
+            assertEquals("Released pending resume must not complete", 0, probe.completedCount.get())
+            assertEquals("Release must not duplicate start callback", 1, probe.startedCount.get())
+            assertEquals("Release must not rerun route check", 2, probe.beforePlaybackCount.get())
+            assertNull("Released playback has no position", positionMs(inst, started.playback))
+            assertFalse("Released playback cannot resume", resume(inst, started.playback))
+            assertFalse("Released playback cannot pause", pause(inst, started.playback))
+        } finally {
+            gate.complete(Unit)
             cleanup(inst, run)
         }
     }
@@ -292,7 +707,7 @@ class InterruptionPlaybackTest {
         inst: Instrumentation,
         probe: Probe,
         seconds: Int,
-        onBeforePlayback: (Int) -> Unit = { _ -> },
+        onBeforePlayback: suspend (Int) -> Unit = { _ -> },
     ): Started {
         val created = createPlayback(inst, probe, seconds, onBeforePlayback)
         onMain(inst) {
@@ -314,7 +729,7 @@ class InterruptionPlaybackTest {
         inst: Instrumentation,
         probe: Probe,
         seconds: Int,
-        onBeforePlayback: (Int) -> Unit = { _ -> },
+        onBeforePlayback: suspend (Int) -> Unit = { _ -> },
     ): Started {
         lateinit var playback: ReplyPlayback
         lateinit var fd: FileDescriptor

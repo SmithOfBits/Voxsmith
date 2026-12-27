@@ -9,6 +9,9 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.smithofbits.voxsmith.MainActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.*
 import org.junit.Assume.assumeNotNull
 import org.junit.Assume.assumeTrue
@@ -110,7 +113,9 @@ class AndroidCallAudioInstrumentedTest {
             inst.waitForIdleSync()
             assertEquals("Speaker preference should survive inactivity", speakerId, callAudio.selected.value)
 
-            inst.runOnMainSync { callAudio.beforePlayback() }
+            runBlocking {
+                withContext(Dispatchers.Main.immediate) { callAudio.beforePlayback() }
+            }
             inst.waitForIdleSync()
             assertTrue("beforePlayback should restore call mode and speaker", waitUntil(inst, 3_000) {
                 manager.mode == AudioManager.MODE_IN_COMMUNICATION &&

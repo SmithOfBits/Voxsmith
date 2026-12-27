@@ -320,7 +320,7 @@ private class PlaybackHandle(
 )
 private fun startSilentPlayback(
     inst: Instrumentation, context: Context, listener: InterruptionListener,
-    captureLog: CaptureLog, recognizer: FakeRecognizer, beforePlayback: () -> Unit,
+    captureLog: CaptureLog, recognizer: FakeRecognizer, beforePlayback: suspend () -> Unit,
 ): PlaybackHandle {
     lateinit var interruption: AndroidInterruption
     lateinit var playback: ReplyPlayback

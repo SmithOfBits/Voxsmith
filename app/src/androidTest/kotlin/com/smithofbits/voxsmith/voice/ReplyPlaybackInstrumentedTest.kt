@@ -17,10 +17,13 @@ import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -41,6 +44,8 @@ class ReplyPlaybackInstrumentedTest {
         val started = AtomicBoolean()
         val completed = AtomicBoolean()
         val failed = AtomicReference<VoiceFailure?>()
+        val onStartedCount = AtomicInteger()
+        val failedCount = AtomicInteger()
         val startedAt = AtomicLong()
         val completedAt = AtomicLong()
     }
@@ -126,6 +131,29 @@ class ReplyPlaybackInstrumentedTest {
     }
 
     @Test
+    fun bluetoothRecoveryWithoutActiveOutputPlaybackReturnsFalse() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val context = inst.targetContext
+        val confirmCalls = AtomicInteger()
+        var output: AndroidVoiceOutput? = null
+        var handled = true
+        try {
+            inst.runOnMainSync {
+                val created = AndroidVoiceOutput(context)
+                output = created
+                handled = created.recoverBluetoothPlayback {
+                    confirmCalls.incrementAndGet()
+                }
+            }
+            assertFalse("No active output playback should not be handled", handled)
+            assertEquals("Confirmation must not run without playback", 0, confirmCalls.get())
+        } finally {
+            val created = output
+            if (created != null) inst.runOnMainSync { created.close() }
+        }
+    }
+
+    @Test
     fun emptyAndOversizedSinksFailWithoutPlayback() {
         val inst = InstrumentationRegistry.getInstrumentation()
         for (oversized in listOf(false, true)) {
@@ -174,6 +202,142 @@ class ReplyPlaybackInstrumentedTest {
             assertFalse("Rejected playback must not complete", probe.completed.get())
             assertFalse("Rejected sink should close", run.fd.valid())
         } finally {
+            cleanup(inst, started)
+        }
+    }
+
+    @Test
+    fun delayedBeforePlaybackWaitsThenStartsActualPlayerOnce() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val entered = AtomicBoolean()
+        val duplicateCallback = AtomicBoolean()
+        val calls = AtomicInteger()
+        var started: Started? = null
+        try {
+            val run = startPlayback(
+                inst, communicationAttributes(), probe,
+                seconds = 1,
+                beforePlayback = {
+                    calls.incrementAndGet()
+                    entered.set(true)
+                    gate.await()
+                },
+            )
+            started = run
+            assertTrue("beforePlayback should wait", waitUntil(inst, 2_000) { entered.get() })
+            assertEquals("One route request while waiting", 1, calls.get())
+            inst.runOnMainSync {
+                run.playback.start(
+                    onCompleted = { duplicateCallback.set(true) },
+                    onFailed = { duplicateCallback.set(true) },
+                )
+            }
+            assertFalse("Player must not start before route confirmation", waitUntil(inst, 300) {
+                probe.onStartedCount.get() > 0 || probe.completed.get() || probe.failedCount.get() > 0
+            })
+            gate.complete(Unit)
+            assertTrue("Playback should start after confirmation", waitUntil(inst, 5_000) {
+                probe.onStartedCount.get() == 1 || probe.failedCount.get() > 0
+            })
+            assertEquals("Playback should not fail", 0, probe.failedCount.get())
+            assertNull(probe.failed.get())
+            assertEquals("Route check should run once", 1, calls.get())
+            assertTrue("Playback should complete", waitUntil(inst, 5_000) {
+                probe.completed.get() || probe.failedCount.get() > 0
+            })
+            assertTrue("Completion callback missing", probe.completed.get())
+            assertEquals("Start callback should run once", 1, probe.onStartedCount.get())
+            assertEquals("Route check should stay single", 1, calls.get())
+            assertFalse("Duplicate start callbacks must be ignored", duplicateCallback.get())
+            assertFalse("Completed playback should close sink", run.fd.valid())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, started)
+        }
+    }
+
+    @Test
+    fun releaseWhileAwaitingRouteConfirmationCancelsWithoutCallbacks() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val entered = AtomicBoolean()
+        val cancelled = AtomicBoolean()
+        val calls = AtomicInteger()
+        var started: Started? = null
+        try {
+            val run = startPlayback(
+                inst, communicationAttributes(), probe,
+                seconds = 1,
+                beforePlayback = {
+                    calls.incrementAndGet()
+                    entered.set(true)
+                    try {
+                        gate.await()
+                    } catch (e: CancellationException) {
+                        cancelled.set(true)
+                        throw e
+                    }
+                },
+            )
+            started = run
+            assertTrue("beforePlayback should wait", waitUntil(inst, 2_000) { entered.get() })
+            inst.runOnMainSync { run.playback.release() }
+            assertFalse("Released sink should close", run.fd.valid())
+            assertTrue("Pending route wait should be canceled", waitUntil(inst, 1_000) { cancelled.get() })
+            gate.complete(Unit)
+            assertFalse("Released playback must not start, complete, or fail", waitUntil(inst, 400) {
+                probe.onStartedCount.get() > 0 || probe.started.get() || probe.completed.get() ||
+                    probe.failedCount.get() > 0
+            })
+            assertEquals("Route check should stay single", 1, calls.get())
+        } finally {
+            gate.complete(Unit)
+            cleanup(inst, started)
+        }
+    }
+
+    @Test
+    fun beforePlaybackFailureAfterSuspensionFailsOnceAndClosesSink() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val probe = Probe()
+        val gate = CompletableDeferred<Unit>()
+        val entered = AtomicBoolean()
+        val rejection = VoiceFailure("Route rejected after wait")
+        var started: Started? = null
+        try {
+            val run = startPlayback(
+                inst, communicationAttributes(), probe,
+                seconds = 1,
+                beforePlayback = {
+                    entered.set(true)
+                    gate.await()
+                    throw rejection
+                },
+            )
+            started = run
+            assertTrue("beforePlayback should wait", waitUntil(inst, 2_000) { entered.get() })
+            assertFalse("No callback before failure", waitUntil(inst, 300) {
+                probe.onStartedCount.get() > 0 || probe.completed.get() || probe.failedCount.get() > 0
+            })
+            gate.complete(Unit)
+            assertTrue("Failure should be delivered", waitUntil(inst, 5_000) {
+                probe.failedCount.get() > 0 || probe.completed.get()
+            })
+            assertSame(rejection, probe.failed.get())
+            assertEquals("Failure should be delivered once", 1, probe.failedCount.get())
+            assertFalse("Failed playback must not start", probe.started.get())
+            assertEquals("Failed playback must not invoke onStarted", 0, probe.onStartedCount.get())
+            assertFalse("Failed playback must not complete", probe.completed.get())
+            assertFalse("Failed sink should close", run.fd.valid())
+            assertFalse("Failure must not repeat or start late", waitUntil(inst, 200) {
+                probe.failedCount.get() > 1 || probe.onStartedCount.get() > 0 ||
+                    probe.completed.get() || probe.started.get()
+            })
+        } finally {
+            gate.complete(Unit)
             cleanup(inst, started)
         }
     }
@@ -268,7 +432,7 @@ class ReplyPlaybackInstrumentedTest {
 
     private inner class SilentSpeechChunk(
         private val seconds: Int,
-        private val beforePlayback: () -> Unit,
+        private val beforePlayback: suspend () -> Unit,
         private val onCompleted: () -> Unit,
         private val onStarted: () -> Unit = {},
     ) : SpeechChunk {
@@ -314,7 +478,7 @@ class ReplyPlaybackInstrumentedTest {
         probe: Probe,
         seconds: Int = 0,
         release: Boolean = false,
-        beforePlayback: () -> Unit = {},
+        beforePlayback: suspend () -> Unit = {},
         adjust: (ParcelFileDescriptor) -> Unit = {},
     ): Started {
         lateinit var fd: FileDescriptor
@@ -322,6 +486,7 @@ class ReplyPlaybackInstrumentedTest {
         inst.runOnMainSync {
             reply = ReplyPlayback(
                 attributes = attributes,
+                onStarted = { probe.onStartedCount.incrementAndGet() },
                 beforePlayback = {
                     beforePlayback()
                     probe.startedAt.set(SystemClock.uptimeMillis())
@@ -334,7 +499,10 @@ class ReplyPlaybackInstrumentedTest {
             adjust(sink)
             reply.start(
                 onCompleted = { probe.completedAt.set(SystemClock.uptimeMillis()); probe.completed.set(true) },
-                onFailed = { probe.failed.set(it) },
+                onFailed = {
+                    probe.failed.set(it)
+                    probe.failedCount.incrementAndGet()
+                },
             )
             if (release) reply.release()
         }
