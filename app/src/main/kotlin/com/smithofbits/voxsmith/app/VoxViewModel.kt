@@ -93,7 +93,11 @@ class VoxViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = AppConfigStorage(appContext, cipher)
     private val audio = AndroidCallAudio(appContext)
     private val voiceInput = AndroidVoiceInput(appContext)
-    private val voiceOutput = AndroidVoiceOutput(appContext, beforePlayback = audio::beforePlayback)
+    private val voiceOutput = AndroidVoiceOutput(
+        appContext,
+        beforePlayback = audio::beforePlayback,
+        selectedDeviceId = { audio.selected.value },
+    )
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()

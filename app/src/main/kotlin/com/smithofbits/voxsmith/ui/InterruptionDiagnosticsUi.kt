@@ -107,6 +107,8 @@ private fun interruptionRouteText(route: InterruptionRoute?): String = when (rou
     InterruptionRoute.EARPIECE -> "Earpiece"
     InterruptionRoute.SPEAKER -> "Speaker"
     InterruptionRoute.OTHER -> "Other"
+    InterruptionRoute.BLUETOOTH_SCO -> "Bluetooth headset"
+    InterruptionRoute.BLUETOOTH_LE -> "Bluetooth LE headset"
     null -> "Unavailable"
 }
 

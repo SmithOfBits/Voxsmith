@@ -35,6 +35,12 @@ private const val ABSENT_LIMIT_FRAMES = 21 // ~420 ms post-pause no-voice reject
 private const val CPU_UNSET = Long.MIN_VALUE
 private const val CPU_UNSUPPORTED = -1L
 
+private fun InterruptionRoute?.isBluetoothRoute(): Boolean =
+    this == InterruptionRoute.BLUETOOTH_SCO || this == InterruptionRoute.BLUETOOTH_LE
+
+private fun InterruptionRoute?.allowsRouteRecapture(): Boolean =
+    this == InterruptionRoute.EARPIECE || this == InterruptionRoute.SPEAKER
+
 /**
  * Main-confined interruption orchestrator for one enabled, unmuted turn.
  *
@@ -238,7 +244,9 @@ internal class AndroidInterruption(
         if (!isCurrent(session)) return false
         closeCapture(session)
         if (!resumePaused(session)) return false
-        if (fallback == ROUTE && session.routeRestarts < 1) {
+        if (fallback == ROUTE && session.route.allowsRouteRecapture() &&
+            session.routeRestarts < 1
+        ) {
             session.routeRestarts++
             return true
         }
@@ -535,6 +543,12 @@ internal class AndroidInterruption(
                 if (candidate) {
                     val detectionNanos = System.nanoTime()
                     val detectionMs = onset.coerceAtLeast(0).toLong() * INTERRUPTION_FRAME_MS
+                    if (route.isBluetoothRoute()) {
+                        val prePauseFailure = checkRouteOnly(capture)
+                        if (prePauseFailure != null) {
+                            return failureNext(session, prePauseFailure)
+                        }
+                    }
                     val pauseNanos = withContext(Dispatchers.Main.immediate) {
                         pauseOnMain(session)
                     } ?: return Next.STOP
@@ -681,6 +695,12 @@ internal class AndroidInterruption(
                 return Next.STOP
             }
 
+            if (route.isBluetoothRoute()) {
+                val preCloseFailure = checkRouteOnly(capture)
+                if (preCloseFailure != null) {
+                    return failureNext(session, preCloseFailure)
+                }
+            }
             // Stop/release capture before recognition and publish updated VERIFYING metrics.
             val closedAt = System.nanoTime()
             try {

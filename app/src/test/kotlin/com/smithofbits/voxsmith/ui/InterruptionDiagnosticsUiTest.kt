@@ -133,6 +133,8 @@ class InterruptionDiagnosticsUiTest {
         val routes = mapOf(
             InterruptionRoute.EARPIECE to "Earpiece", InterruptionRoute.SPEAKER to "Speaker",
             InterruptionRoute.OTHER to "Other",
+            InterruptionRoute.BLUETOOTH_SCO to "Bluetooth headset",
+            InterruptionRoute.BLUETOOTH_LE to "Bluetooth LE headset",
         )
         assertEquals(InterruptionRoute.entries.size, routes.size)
         routes.forEach { (route, text) ->

@@ -1,5 +1,6 @@
 package com.smithofbits.voxsmith.voice
 
+import android.media.AudioDeviceInfo
 import com.smithofbits.voxsmith.core.InterruptionFallback
 import com.smithofbits.voxsmith.core.InterruptionRoute
 import org.junit.Assert.assertEquals
@@ -9,7 +10,22 @@ import org.junit.Test
 class CommunicationCaptureTest {
     private val earpiece = InterruptionRoute.EARPIECE
     private val speaker = InterruptionRoute.SPEAKER
+    private val sco = InterruptionRoute.BLUETOOTH_SCO
+    private val le = InterruptionRoute.BLUETOOTH_LE
     private val other = InterruptionRoute.OTHER
+
+    private val bluetoothRoute = BluetoothRouteSnapshot(
+        expectedCommunicationId = 10,
+        expectedRoute = sco,
+        expectedInputId = 21,
+        communicationId = 10,
+        communicationRoute = sco,
+        matchingOutputId = 10,
+        inputId = 21,
+        inputRoute = sco,
+        matchingInputId = 21,
+        silenced = false,
+    )
 
     @Test
     fun frameIsTwentyMillisecondsOfMonoPcm16() {
@@ -245,6 +261,268 @@ class CommunicationCaptureTest {
                 recorderAvailable = false,
                 recordingStarted = true,
                 silenced = false,
+            ),
+        )
+    }
+
+    @Test
+    fun initialRouteAcceptsBluetoothCallProfiles() {
+        assertNull(CommunicationCapturePolicy.initialRouteFallback(sco))
+        assertNull(CommunicationCapturePolicy.initialRouteFallback(le))
+    }
+
+    @Test
+    fun androidAudioTypesMapToSupportedCallProfilesOnly() {
+        assertNull(CommunicationCapturePolicy.routeForDeviceType(null))
+        assertEquals(
+            earpiece,
+            CommunicationCapturePolicy.routeForDeviceType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE),
+        )
+        assertEquals(
+            speaker,
+            CommunicationCapturePolicy.routeForDeviceType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
+        )
+        assertEquals(
+            speaker,
+            CommunicationCapturePolicy.routeForDeviceType(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
+            ),
+        )
+        assertEquals(
+            sco,
+            CommunicationCapturePolicy.routeForDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO),
+        )
+        assertEquals(
+            le,
+            CommunicationCapturePolicy.routeForDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET),
+        )
+        listOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_BUILTIN_MIC,
+        ).forEach {
+            assertEquals(other, CommunicationCapturePolicy.routeForDeviceType(it))
+        }
+    }
+
+    @Test
+    fun openRouteRequiresExplicitBluetoothSelectionAndUniqueOutput() {
+        assertNull(CommunicationCapturePolicy.openRouteFallback(null, 4, earpiece))
+        assertNull(CommunicationCapturePolicy.openRouteFallback(10, 10, sco, 10))
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.openRouteFallback(10, 4, earpiece),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.openRouteFallback(null, 10, sco, 10),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.openRouteFallback(11, 10, sco, 10),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.openRouteFallback(10, 10, sco, null),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.openRouteFallback(10, 10, sco, 11),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.openRouteFallback(10, null, sco, null),
+        )
+        assertEquals(
+            InterruptionFallback.UNSUPPORTED,
+            CommunicationCapturePolicy.openRouteFallback(10, 10, other, 10),
+        )
+    }
+
+    @Test
+    fun bluetoothInputResolverRejectsDisagreementAndNeedsActiveRecording() {
+        val routed = RecorderInput(21, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        val otherId = RecorderInput(22, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        val otherType = RecorderInput(21, AudioDeviceInfo.TYPE_BLE_HEADSET)
+        assertNull(CommunicationCapturePolicy.resolveBluetoothInput(null, null, true))
+        assertEquals(
+            routed,
+            CommunicationCapturePolicy.resolveBluetoothInput(routed, null, false),
+        )
+        assertEquals(
+            routed,
+            CommunicationCapturePolicy.resolveBluetoothInput(routed, routed, true),
+        )
+        assertEquals(
+            routed,
+            CommunicationCapturePolicy.resolveBluetoothInput(null, routed, true),
+        )
+        assertNull(CommunicationCapturePolicy.resolveBluetoothInput(null, routed, false))
+        assertNull(CommunicationCapturePolicy.resolveBluetoothInput(routed, otherId, true))
+        assertNull(CommunicationCapturePolicy.resolveBluetoothInput(routed, otherType, true))
+    }
+
+    @Test
+    fun bluetoothRouteRequiresExplicitPinnedProfilesAndUniqueEndpoints() {
+        assertNull(CommunicationCapturePolicy.checkBluetoothRoute(bluetoothRoute))
+        assertNull(
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(expectedInputId = null),
+            ),
+        )
+        assertNull(
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(
+                    expectedCommunicationId = 30,
+                    expectedRoute = le,
+                    communicationId = 30,
+                    communicationRoute = le,
+                    matchingOutputId = 30,
+                    expectedInputId = 41,
+                    inputId = 41,
+                    inputRoute = le,
+                    matchingInputId = 41,
+                ),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.UNSUPPORTED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(inputRoute = other),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.UNSUPPORTED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(inputRoute = le),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(expectedCommunicationId = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(communicationId = null, communicationRoute = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(communicationRoute = le),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.UNSUPPORTED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(communicationRoute = other),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(communicationId = 11, matchingOutputId = 11),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(matchingOutputId = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(expectedInputId = 20),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(inputId = 22, matchingInputId = 22),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(matchingInputId = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(inputId = null, inputRoute = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.UNSUPPORTED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(expectedRoute = other),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.SILENCED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(silenced = true),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.SILENCED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(silenced = true, inputRoute = other),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(silenced = true, matchingOutputId = null),
+            ),
+        )
+    }
+
+    @Test
+    fun closedBluetoothRouteKeepsPinnedInputAndOutputAvailable() {
+        assertNull(CommunicationCapturePolicy.checkBluetoothRoute(bluetoothRoute))
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(matchingOutputId = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(matchingInputId = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(matchingInputId = 22),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(inputId = null),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.ROUTE,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(communicationId = 11, matchingOutputId = 11),
+            ),
+        )
+        assertEquals(
+            InterruptionFallback.SILENCED,
+            CommunicationCapturePolicy.checkBluetoothRoute(
+                bluetoothRoute.copy(silenced = true),
             ),
         )
     }

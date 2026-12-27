@@ -21,6 +21,7 @@ Voxsmith intentionally uses native Android on-device speech recognition and offl
 
 - Voxsmith has primarily been tested on a Samsung Galaxy S23+ running Android 17. Compatibility with other devices is not guaranteed. See [automated results and field checks](docs/testing.md#v041-verification-status).
 - In limited v0.4.1 testing, disabling automatic mute prevented muting during prolonged silence. Tones between Listening and Waiting remained audible with either sound setting. Locked-screen silence recovery and the full physical checklist remain unverified.
+- In a pre-release test on a Samsung Galaxy S26 Ultra running Android 17, the user reported that playback and Natural interruption worked on every output tested, including Bluetooth. Select the headset explicitly from **Audio**. See [field results and limitations](docs/testing.md#unreleased-after-v041).
 - **Candidates (not promises):** UI/accessibility polish, explicit remote interrupt, and richer permission/form support ([Roadmap](docs/roadmap.md)).
 
 ## Build and install

@@ -44,6 +44,7 @@ class InterruptionPlaybackTest {
         val failedCount = AtomicInteger()
         val failed = AtomicReference<VoiceFailure?>()
         val beforePlaybackCount = AtomicInteger()
+        val bluetoothRecoveredCount = AtomicInteger()
         val startedAt = AtomicLong()
         val completedAt = AtomicLong()
     }
@@ -384,6 +385,7 @@ class InterruptionPlaybackTest {
             assertEquals("Confirmation should start inline once", 1, confirmCalls.get())
             assertEquals("Recovery must not run normal beforePlayback", 1, probe.beforePlaybackCount.get())
             assertEquals("Recovery must not repeat start callback", 1, probe.startedCount.get())
+            assertEquals("Pending recovery must not signal callback", 0, probe.bluetoothRecoveredCount.get())
             val pausedAt = requireNotNull(positionMs(inst, started.playback))
             assertFalse("New pause must be refused during recovery", pause(inst, started.playback))
             assertFalse("Interruption resume must not interfere with recovery",
@@ -405,6 +407,7 @@ class InterruptionPlaybackTest {
             assertEquals("Confirmation should stay single", 1, confirmCalls.get())
             assertEquals("Resume must not rerun normal beforePlayback", 1, probe.beforePlaybackCount.get())
             assertEquals("Recovery must keep one start callback", 1, probe.startedCount.get())
+            assertEquals("Recovery success callback must run once", 1, probe.bluetoothRecoveredCount.get())
             assertTrue("Recovered playback should complete", waitUntil(inst, 6_000) {
                 probe.completedCount.get() > 0 || probe.failedCount.get() > 0
             })
@@ -412,6 +415,7 @@ class InterruptionPlaybackTest {
             assertNull(probe.failed.get())
             assertEquals("Completion should be delivered once", 1, probe.completedCount.get())
             assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertEquals("Recovery callback must stay single", 1, probe.bluetoothRecoveredCount.get())
             assertFalse("Completed playback should close sink", started.fd.valid())
         } finally {
             gate.complete(Unit)
@@ -456,6 +460,8 @@ class InterruptionPlaybackTest {
             assertEquals("Failed recovery must not run normal beforePlayback", 1,
                 probe.beforePlaybackCount.get())
             assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertEquals("Failed recovery must not signal callback", 0,
+                probe.bluetoothRecoveredCount.get())
             assertFalse("Failed recovery should close sink", started.fd.valid())
             assertNull("Failed recovery releases position", positionMs(inst, started.playback))
             val source = onMain(inst) { started.playback.referenceSource() }
@@ -513,6 +519,8 @@ class InterruptionPlaybackTest {
             assertEquals("Released recovery must not fail", 0, probe.failedCount.get())
             assertEquals("Released recovery must not complete", 0, probe.completedCount.get())
             assertEquals("Released recovery must not restart", 1, probe.startedCount.get())
+            assertEquals("Released recovery must not signal callback", 0,
+                probe.bluetoothRecoveredCount.get())
             assertEquals("Confirmation must not rerun", 1, confirmCalls.get())
             assertNull("Released playback has no position", positionMs(inst, started.playback))
             assertFalse("Released playback cannot resume", resume(inst, started.playback))
@@ -548,6 +556,8 @@ class InterruptionPlaybackTest {
                 (positionMs(inst, started.playback) ?: -1) > pausedAt || probe.failedCount.get() > 0
             })
             assertEquals("First recovery should not fail", 0, probe.failedCount.get())
+            assertEquals("First recovery callback should run once", 1,
+                probe.bluetoothRecoveredCount.get())
             assertTrue("Repeat fallback should be handled as fail-closed", onMain(inst) {
                 started.playback.recoverBluetoothPlayback {
                     secondConfirmCalls.incrementAndGet()
@@ -559,6 +569,8 @@ class InterruptionPlaybackTest {
                 SELECTED_ROUTE_UNAVAILABLE_ERROR, probe.failed.get()?.message)
             assertEquals("Repeat fallback must not complete", 0, probe.completedCount.get())
             assertEquals("Start callback must stay single", 1, probe.startedCount.get())
+            assertEquals("Repeat failure must not signal callback", 1,
+                probe.bluetoothRecoveredCount.get())
             assertFalse("Repeat fallback should close sink", started.fd.valid())
             assertNull("Repeat fallback releases position", positionMs(inst, started.playback))
             Thread.sleep(150)
@@ -596,6 +608,8 @@ class InterruptionPlaybackTest {
                 SELECTED_ROUTE_UNAVAILABLE_ERROR, probe.failed.get()?.message)
             assertEquals("Paused fallback must not complete", 0, probe.completedCount.get())
             assertEquals("Paused fallback must not resume start callback", 1, probe.startedCount.get())
+            assertEquals("Paused fallback must not signal callback", 0,
+                probe.bluetoothRecoveredCount.get())
             assertFalse("Paused fallback should close sink", started.fd.valid())
             assertNull("Paused fallback releases position", positionMs(inst, started.playback))
             Thread.sleep(150)
@@ -743,6 +757,9 @@ class InterruptionPlaybackTest {
                 beforePlayback = {
                     val count = probe.beforePlaybackCount.incrementAndGet()
                     onBeforePlayback(count)
+                },
+                onBluetoothRecovered = {
+                    probe.bluetoothRecoveredCount.incrementAndGet()
                 },
             )
             val sink = requireNotNull(playback.openSink())

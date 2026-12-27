@@ -32,6 +32,7 @@ internal class ReplyPlayback(
     private val attributes: AudioAttributes,
     private val onStarted: () -> Unit = {},
     private val beforePlayback: suspend () -> Unit = {},
+    private val onBluetoothRecovered: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var sink: ParcelFileDescriptor? = null
@@ -273,8 +274,11 @@ internal class ReplyPlayback(
                         playbackStarted = true
                         onStarted()
                     }
-                    GateAction.RESUME, GateAction.RECOVER_BLUETOOTH ->
+                    GateAction.RESUME -> pausedForInterruption = false
+                    GateAction.RECOVER_BLUETOOTH -> {
                         pausedForInterruption = false
+                        runCatching { onBluetoothRecovered() }
+                    }
                 }
             } catch (e: Exception) {
                 if (action != GateAction.START) pausedForInterruption = false

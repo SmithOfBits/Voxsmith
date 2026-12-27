@@ -60,6 +60,7 @@ internal class SpeechBlockChunker(
 class AndroidVoiceOutput(
     context: Context,
     private val beforePlayback: suspend () -> Unit = {},
+    private val selectedDeviceId: () -> Int? = { null },
 ) : VoiceOutput {
     private val appContext = context.applicationContext ?: context
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -78,6 +79,7 @@ class AndroidVoiceOutput(
     private var playingChunk: AndroidSpeechChunk? = null
     private var playingPlayback: ReplyPlayback? = null
     private var bluetoothRecoveryUsed = false
+    private var bluetoothRecoveryPending = false
 
     private val progressListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
@@ -236,6 +238,7 @@ class AndroidVoiceOutput(
             speechQueue?.stop()
             speechQueue = queue
             bluetoothRecoveryUsed = false
+            bluetoothRecoveryPending = false
             queue.speak(onBusy) { chunker.next() }
         } catch (e: CancellationException) {
             throw e
@@ -251,6 +254,7 @@ class AndroidVoiceOutput(
             speechQueue?.stop()
             playingChunk = null
             playingPlayback = null
+            bluetoothRecoveryPending = false
             interruptionListener = null
             closeInterruption(resume = false)
         }
@@ -277,16 +281,23 @@ class AndroidVoiceOutput(
             if (!stillActive()) {
                 throw CancellationException("Speech playback was canceled.")
             }
+            interruption?.finish(playback)
+            if (!stillActive()) {
+                throw CancellationException("Speech playback was canceled.")
+            }
             confirm()
             if (!stillActive()) {
                 throw CancellationException("Speech playback was canceled.")
             }
         }
+        bluetoothRecoveryPending = true
         bluetoothRecoveryUsed = true
-        return playback.recoverBluetoothPlayback(
+        val handled = playback.recoverBluetoothPlayback(
             allowRecovery = recoveryAllowed,
             confirm = guardedConfirm,
         )
+        if (!handled) bluetoothRecoveryPending = false
+        return handled
     }
 
     override fun setInterruption(listener: InterruptionListener?) {
@@ -303,18 +314,30 @@ class AndroidVoiceOutput(
                 closeInterruption(resume = true)
                 interruptionListener = next
             }
-            if (interruption == null) {
-                val created = runCatching { AndroidInterruption(appContext, next) }.getOrNull()
-                    ?: return@onMain
-                interruption = created
-                val chunk = playingChunk
-                val playback = playingPlayback
-                if (chunk != null && playback != null &&
-                    chunk.activePlaybackForInterruption() === playback
-                ) {
-                    runCatching { created.start(playback, chunk.text) }
-                }
-            }
+            if (bluetoothRecoveryPending) return@onMain
+            ensureInterruption()
+        }
+    }
+
+    private fun ensureInterruption() {
+        if (interruption != null) return
+        val listener = interruptionListener ?: return
+        val created = runCatching {
+            AndroidInterruption(
+                context = appContext,
+                listener = listener,
+                createCapture = {
+                    CommunicationCapture(appContext, expectedDeviceId = selectedDeviceId())
+                },
+            )
+        }.getOrNull() ?: return
+        interruption = created
+        val chunk = playingChunk
+        val playback = playingPlayback
+        if (chunk != null && playback != null &&
+            chunk.activePlaybackForInterruption() === playback
+        ) {
+            runCatching { created.start(playback, chunk.text) }
         }
     }
 
@@ -328,6 +351,7 @@ class AndroidVoiceOutput(
         val playback = chunk.activePlaybackForInterruption() ?: return
         playingChunk = chunk
         playingPlayback = playback
+        if (bluetoothRecoveryPending) return
         val monitoring = interruption ?: return
         runCatching { monitoring.start(playback, chunk.text) }
     }
@@ -336,8 +360,25 @@ class AndroidVoiceOutput(
         if (playingChunk !== chunk || playingPlayback !== playback) return
         playingChunk = null
         playingPlayback = null
+        bluetoothRecoveryPending = false
         val monitoring = interruption ?: return
         runCatching { monitoring.finish(playback) }
+    }
+
+    private fun onBluetoothPlaybackRecovered(chunk: AndroidSpeechChunk) {
+        val playback = chunk.activePlaybackForInterruption() ?: return
+        if (playingChunk !== chunk || playingPlayback !== playback) return
+        val continuation = chunk.activePlayContinuation()
+        if (continuation == null || !continuation.isActive) return
+        if (!bluetoothRecoveryPending) return
+        bluetoothRecoveryPending = false
+        if (interruptionListener == null) return
+        val existing = interruption
+        if (existing != null) {
+            runCatching { existing.start(playback, chunk.text) }
+        } else {
+            ensureInterruption()
+        }
     }
 
     override fun close() {
@@ -351,6 +392,7 @@ class AndroidVoiceOutput(
             speechQueue?.stop()
             playingChunk = null
             playingPlayback = null
+            bluetoothRecoveryPending = false
             interruptionListener = null
             closeInterruption(resume = false)
             activeSynthesis?.let {
@@ -570,6 +612,9 @@ class AndroidVoiceOutput(
                     if (released || playContinuation !== continuation || !continuation.isActive) {
                         throw CancellationException("Speech playback was canceled.")
                     }
+                },
+                onBluetoothRecovered = {
+                    onBluetoothPlaybackRecovered(this@AndroidSpeechChunk)
                 },
             )
             playback = reply

@@ -23,7 +23,7 @@ enum class InterruptionStage {
     UNAVAILABLE,
 }
 
-enum class InterruptionRoute { EARPIECE, SPEAKER, OTHER }
+enum class InterruptionRoute { EARPIECE, SPEAKER, OTHER, BLUETOOTH_SCO, BLUETOOTH_LE }
 
 enum class InterruptionFallback {
     UNSUPPORTED,

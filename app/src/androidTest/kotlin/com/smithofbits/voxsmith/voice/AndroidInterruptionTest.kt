@@ -176,6 +176,7 @@ private class SyntheticCapture(
     private val frames: List<ShortArray>,
     private val aecAvailable: Boolean,
     private val aecActive: Boolean,
+    private val fixedRoute: InterruptionRoute? = null,
 ) : MonitorCapture {
     val openCount = AtomicInteger()
     val closeCount = AtomicInteger()
@@ -193,8 +194,9 @@ private class SyntheticCapture(
     override fun open(): InterruptionStatus {
         openCount.incrementAndGet()
         if (Looper.myLooper() == Looper.getMainLooper()) violations.set(violations.get() or OPEN_ON_MAIN)
-        val device = manager.communicationDevice.also { openDeviceId.set(it?.id ?: -1) }
-        val route = routeFor(device).also { openRoute.set(it) }
+        val device = manager.communicationDevice
+        val route = (fixedRoute ?: routeFor(device)).also { openRoute.set(it) }
+        openDeviceId.set(if (fixedRoute != null) SYNTHETIC_DEVICE_ID else (device?.id ?: -1))
         return InterruptionStatus(InterruptionStage.MONITORING, route, aecAvailable, aecActive)
     }
     override fun read(frame: ShortArray): InterruptionFallback? {
@@ -221,6 +223,7 @@ private class SyntheticCapture(
         if (injectedRouteChanged.get()) return InterruptionFallback.ROUTE
         val expected = openRoute.get() ?: return InterruptionFallback.ROUTE
         if (!isSupported(expected)) return InterruptionFallback.UNSUPPORTED
+        if (fixedRoute != null) return null
         val device = manager.communicationDevice
         val actual = routeFor(device)
         if (device == null || actual == null) return InterruptionFallback.ROUTE
@@ -229,7 +232,8 @@ private class SyntheticCapture(
     }
     override fun close() { closed.set(true); closeCount.incrementAndGet() }
     private fun isSupported(route: InterruptionRoute): Boolean =
-        route == InterruptionRoute.EARPIECE || route == InterruptionRoute.SPEAKER
+        route == InterruptionRoute.EARPIECE || route == InterruptionRoute.SPEAKER ||
+            route == InterruptionRoute.BLUETOOTH_SCO || route == InterruptionRoute.BLUETOOTH_LE
     private fun routeFor(device: AudioDeviceInfo?): InterruptionRoute? = when (device?.type) {
         null -> null
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> InterruptionRoute.EARPIECE
@@ -240,17 +244,21 @@ private class SyntheticCapture(
         const val OPEN_ON_MAIN = 1
         const val READ_ON_MAIN = 2
         const val BAD_FRAME = 4
+        const val SYNTHETIC_DEVICE_ID = 0x4254
     }
 }
 private class CaptureLog(
     private val manager: AudioManager,
     private val primary: List<ShortArray>,
+    private val fixedRoute: InterruptionRoute? = null,
 ) {
     val captures = CopyOnWriteArrayList<SyntheticCapture>()
     private val next = AtomicInteger(0)
     fun create(): MonitorCapture {
         val frames = if (next.getAndIncrement() == 0) primary else emptyList()
-        return SyntheticCapture(manager, frames, aecAvailable = true, aecActive = true).also { captures.add(it) }
+        return SyntheticCapture(
+            manager, frames, aecAvailable = true, aecActive = true, fixedRoute = fixedRoute,
+        ).also { captures.add(it) }
     }
     fun allClosed(): Boolean = captures.isNotEmpty() && captures.all { it.isClosed() }
     fun assertHealthy(allowedRoutes: Set<InterruptionRoute>) {
@@ -605,6 +613,138 @@ class AndroidInterruptionTest {
             assertClean(inst, c, setOf(InterruptionRoute.SPEAKER, InterruptionRoute.EARPIECE))
         }
     }
+    @Test
+    fun bluetoothScoInterruptionAcceptsPositiveRecognizerResult() {
+        withCase(
+            answer = SYNTHETIC_RECOGNITION,
+            captureRoute = InterruptionRoute.BLUETOOTH_SCO,
+        ) { inst, _, _, c ->
+            awaitProvider(inst, c, expectedRoute = InterruptionRoute.BLUETOOTH_SCO)
+            assertTrue("Verified BT result should arrive", waitUntil(inst, 4_000) {
+                c.listener.results.isNotEmpty()
+            })
+            assertEquals("Exactly one verified BT result", 1, c.listener.results.size)
+            val result = c.listener.results.single()
+            assertEquals(SYNTHETIC_RECOGNITION, result.text)
+            assertLatencies(result)
+            assertTrue("Successful BT verification must not report fallback/unavailable",
+                c.listener.statuses.none {
+                    it.fallback != null || it.stage == InterruptionStage.UNAVAILABLE
+                })
+            val monitoring = c.listener.statuses.firstOrNull { it.stage == InterruptionStage.MONITORING }
+            assertEquals("BT monitoring route", InterruptionRoute.BLUETOOTH_SCO, monitoring?.route)
+            assertTrue("Post-close BT route check should run",
+                c.captureLog.captures.first().checkRouteAfterClose.get() > 0)
+            assertFalse("Accepted BT interruption must not complete playback",
+                c.handle.completed.get())
+            cleanup(inst, c.handle)
+            assertClean(inst, c, setOf(InterruptionRoute.BLUETOOTH_SCO))
+            assertEquals("BT interruption must not create another capture",
+                1, c.captureLog.captures.size)
+            assertEquals("No late BT verified result", 1, c.listener.results.size)
+        }
+    }
+
+    @Test
+    fun changedBluetoothRouteDiscardsCandidateAndDoesNotRecaptureBuiltIn() {
+        val gate = CompletableDeferred<Unit>()
+        withCase(
+            answer = SYNTHETIC_RECOGNITION,
+            gate = gate,
+            captureRoute = InterruptionRoute.BLUETOOTH_LE,
+        ) { inst, _, _, c ->
+            awaitProvider(inst, c, gated = true, expectedRoute = InterruptionRoute.BLUETOOTH_LE)
+            c.captureLog.captures.first().injectedRouteChanged.set(true)
+            assertTrue("Changed BT route must cancel recognition", waitUntil(inst, 3_000) {
+                c.recognizer.cancelled.get()
+            })
+            assertTrue("Changed BT route must exit provider before gate release",
+                c.recognizer.exited.await(2, TimeUnit.SECONDS))
+            gate.complete(Unit)
+            inst.waitForIdleSync()
+            awaitPlaybackComplete(inst, c)
+            assertTrue("Changed BT route must not accept result", c.listener.results.isEmpty())
+            assertTrue("Changed BT route must fall back unavailable ROUTE",
+                c.listener.statuses.any {
+                    it.stage == InterruptionStage.UNAVAILABLE &&
+                        it.fallback == InterruptionFallback.ROUTE
+                })
+            assertEquals("BT route failure must not recapture",
+                1, c.captureLog.captures.size)
+            assertEquals("Only the synthetic BT capture should exist",
+                InterruptionRoute.BLUETOOTH_LE, c.captureLog.captures.first().openRoute.get())
+            assertClean(inst, c, setOf(InterruptionRoute.BLUETOOTH_LE))
+        }
+    }
+
+    @Test
+    fun bluetoothStopCloseWhileVerifyingCancelsWithoutResumeOrLateResult() {
+        val gate = CompletableDeferred<Unit>()
+        withCase(
+            answer = SYNTHETIC_RECOGNITION,
+            gate = gate,
+            captureRoute = InterruptionRoute.BLUETOOTH_SCO,
+        ) { inst, _, _, c ->
+            awaitProvider(inst, c, gated = true, expectedRoute = InterruptionRoute.BLUETOOTH_SCO)
+            val pausedAt = requireNotNull(positionMs(inst, c.handle.playback))
+            inst.runOnMainSync { c.handle.interruption.close(false) }
+            gate.complete(Unit)
+            assertTrue("Provider should finish/cancel",
+                c.recognizer.exited.await(3, TimeUnit.SECONDS))
+            inst.waitForIdleSync()
+            Thread.sleep(200)
+            inst.waitForIdleSync()
+            assertTrue("Late BT result must be dropped", c.listener.results.isEmpty())
+            assertNull("Close must not fail playback", c.handle.failed.get())
+            assertFalse("Close must not complete paused playback", c.handle.completed.get())
+            val stillPaused = requireNotNull(positionMs(inst, c.handle.playback))
+            assertTrue(
+                "Close without resume must keep playback paused from $pausedAt to $stillPaused",
+                kotlin.math.abs(stillPaused - pausedAt) <= 100,
+            )
+            assertTrue("BT capture should close",
+                c.captureLog.captures.first().isClosed())
+            assertEquals("Close must not create another capture",
+                1, c.captureLog.captures.size)
+            assertEquals("Close ends at IDLE",
+                InterruptionStage.IDLE, c.listener.latestStatus.get()?.stage)
+            cleanup(inst, c.handle)
+            assertClean(inst, c, setOf(InterruptionRoute.BLUETOOTH_SCO))
+        }
+    }
+
+    @Test
+    fun latchedBluetoothFallbackSurvivesFinishAndRestartOnSameInterruption() {
+        withCase(
+            answer = null,
+            captureRoute = InterruptionRoute.BLUETOOTH_SCO,
+        ) { inst, _, _, c ->
+            awaitProvider(inst, c, expectedRoute = InterruptionRoute.BLUETOOTH_SCO)
+            assertTrue("Null BT result should latch AUDIO_NOT_READ", waitUntil(inst, 5_000) {
+                c.listener.statuses.any {
+                    it.stage == InterruptionStage.UNAVAILABLE &&
+                        it.fallback == InterruptionFallback.AUDIO_NOT_READ
+                }
+            })
+            awaitPlaybackComplete(inst, c)
+            val before = c.listener.statuses.size
+            inst.runOnMainSync {
+                c.handle.interruption.finish(c.handle.playback)
+                c.handle.interruption.start(c.handle.playback, SYNTHETIC_REPLY_TEXT)
+            }
+            inst.waitForIdleSync()
+            assertTrue("Restart on same interruption should report latch",
+                c.listener.statuses.size > before)
+            val latest = c.listener.latestStatus.get()
+            assertEquals("Latched stage", InterruptionStage.UNAVAILABLE, latest?.stage)
+            assertEquals("Latched fallback", InterruptionFallback.AUDIO_NOT_READ,
+                latest?.fallback)
+            assertEquals("Latched restart must not create capture",
+                1, c.captureLog.captures.size)
+            assertClean(inst, c, setOf(InterruptionRoute.BLUETOOTH_SCO))
+        }
+    }
+
     private fun withCase(
         answer: String?,
         gate: CompletableDeferred<Unit>? = null,
@@ -612,6 +752,7 @@ class AndroidInterruptionTest {
         failOnRecognize: Boolean = false,
         beforeStart: () -> Unit = {},
         configure: (Case) -> Unit = {},
+        captureRoute: InterruptionRoute? = null,
         block: (Instrumentation, AudioManager, AndroidCallAudio, Case) -> Unit,
     ) {
         val inst = InstrumentationRegistry.getInstrumentation()
@@ -619,7 +760,7 @@ class AndroidInterruptionTest {
             beforeStart()
             var case: Case? = null
             try {
-                val captureLog = CaptureLog(manager, primarySpeechStream())
+                val captureLog = CaptureLog(manager, primarySpeechStream(), fixedRoute = captureRoute)
                 val recognizer = FakeRecognizer(
                     captureLog, answer, PRE_ROLL_PREFIX,
                     { listener.latestStatus.get() }, gate, failOnRecognize,
@@ -638,14 +779,19 @@ class AndroidInterruptionTest {
             }
         }
     }
-    private fun awaitProvider(inst: Instrumentation, case: Case, gated: Boolean = false) {
+    private fun awaitProvider(
+        inst: Instrumentation,
+        case: Case,
+        gated: Boolean = false,
+        expectedRoute: InterruptionRoute = InterruptionRoute.SPEAKER,
+    ) {
         assertTrue("Playback should start", case.handle.started.await(5, TimeUnit.SECONDS))
         inst.waitForIdleSync()
         assertTrue("Recognition should be requested", case.recognizer.entered.await(6, TimeUnit.SECONDS))
         if (!gated) assertTrue("Provider should return", case.recognizer.exited.await(2, TimeUnit.SECONDS))
-        assertRecognizerCalled(case)
+        assertRecognizerCalled(case, expectedRoute)
     }
-    private fun assertRecognizerCalled(case: Case) {
+    private fun assertRecognizerCalled(case: Case, expectedRoute: InterruptionRoute) {
         assertTrue("Recorder must close before provider", case.recognizer.closedBeforeProvider.get())
         assertTrue("Recognized audio must retain pre-roll", case.recognizer.retainsPreRoll.get())
         assertEquals("Recognition language", LANGUAGE, case.recognizer.languageSeen.get())
@@ -654,8 +800,13 @@ class AndroidInterruptionTest {
         assertEquals("One recognition request", 1, case.recognizer.calls.get())
         val monitoring = case.listener.statuses.firstOrNull { it.stage == InterruptionStage.MONITORING }
         assertNotNull("Monitoring status should be emitted", monitoring)
-        assertEquals("Monitoring route should be speaker", InterruptionRoute.SPEAKER, monitoring?.route)
+        assertEquals("Monitoring route", expectedRoute, monitoring?.route)
         assertNull("Monitoring must not fall back", monitoring?.fallback)
+    }
+    private fun positionMs(inst: Instrumentation, playback: ReplyPlayback): Int? {
+        val value = AtomicReference<Int?>()
+        inst.runOnMainSync { value.set(playback.positionMs()) }
+        return value.get()
     }
     private fun assertLatencies(result: RecordingListener.Recognized) {
         listOf(

@@ -8,6 +8,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
@@ -29,18 +30,67 @@ internal interface MonitorCapture {
     fun close()
 }
 
+private fun isBluetoothRoute(route: InterruptionRoute?): Boolean =
+    route == InterruptionRoute.BLUETOOTH_SCO || route == InterruptionRoute.BLUETOOTH_LE
+
+/** Pure recorder input report (Android device id/type only; never names or addresses). */
+internal data class RecorderInput(val id: Int, val type: Int)
+
+/** Expected and observed Bluetooth route evidence for one capture route check. */
+internal data class BluetoothRouteSnapshot(
+    val expectedCommunicationId: Int?,
+    val expectedRoute: InterruptionRoute?,
+    val expectedInputId: Int?,
+    val communicationId: Int?,
+    val communicationRoute: InterruptionRoute?,
+    val matchingOutputId: Int?,
+    val inputId: Int?,
+    val inputRoute: InterruptionRoute?,
+    val matchingInputId: Int?,
+    val silenced: Boolean,
+)
+
 /** Pure route/fallback policy, free of Android calls so JVM tests cover route and safety rules. */
 internal object CommunicationCapturePolicy {
+    fun routeForDeviceType(type: Int?): InterruptionRoute? = when (type) {
+        null -> null
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> InterruptionRoute.EARPIECE
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> InterruptionRoute.SPEAKER
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> InterruptionRoute.BLUETOOTH_SCO
+        AudioDeviceInfo.TYPE_BLE_HEADSET -> InterruptionRoute.BLUETOOTH_LE
+        else -> InterruptionRoute.OTHER
+    }
+
     fun initialRouteFallback(route: InterruptionRoute?): InterruptionFallback? = when (route) {
-        InterruptionRoute.EARPIECE, InterruptionRoute.SPEAKER -> null
+        InterruptionRoute.EARPIECE, InterruptionRoute.SPEAKER,
+        InterruptionRoute.BLUETOOTH_SCO, InterruptionRoute.BLUETOOTH_LE -> null
         InterruptionRoute.OTHER -> InterruptionFallback.UNSUPPORTED
         null -> InterruptionFallback.ROUTE
     }
 
     /**
-     * Requires the same supported built-in earpiece/speaker baseline. Used while capturing and
-     * after a normal close, comparing the stored baseline even though the recorder is released.
+     * Expected IDs are optional for built-in routes, but Bluetooth requires an explicit
+     * selected communication device ID plus a unique matching-profile output device.
      */
+    fun openRouteFallback(
+        expectedId: Int?,
+        actualId: Int?,
+        actualRoute: InterruptionRoute?,
+        matchingOutputId: Int? = actualId,
+    ): InterruptionFallback? {
+        initialRouteFallback(actualRoute)?.let { return it }
+        if (actualId == null) return InterruptionFallback.ROUTE
+        if (expectedId != null && expectedId != actualId) return InterruptionFallback.ROUTE
+        if (isBluetoothRoute(actualRoute) &&
+            (expectedId == null || matchingOutputId != actualId)
+        ) {
+            return InterruptionFallback.ROUTE
+        }
+        return null
+    }
+
+    /** Requires the same supported baseline; Bluetooth profile and endpoint checks are separate. */
     fun checkCommunicationRoute(
         expectedId: Int?, expectedRoute: InterruptionRoute?,
         actualId: Int?, actualRoute: InterruptionRoute?,
@@ -83,23 +133,81 @@ internal object CommunicationCapturePolicy {
         )
     }
 
+    /**
+     * Resolves the post-start recorder input: routedDevice wins unless it disagrees with the
+     * active recording configuration; configuration.audioDevice is only a fallback while active.
+     */
+    fun resolveBluetoothInput(
+        routed: RecorderInput?,
+        configured: RecorderInput?,
+        recording: Boolean,
+    ): RecorderInput? {
+        if (routed != null && configured != null) {
+            return if (routed.id == configured.id && routed.type == configured.type) {
+                routed
+            } else {
+                null
+            }
+        }
+        if (routed != null) return routed
+        return if (recording) configured else null
+    }
+
+    /**
+     * Strict Bluetooth check shared after start, during capture, and after close. The matching
+     * profile output and input must each be unique (singleOrNull IDs), pinned, and type-matched;
+     * mute/silencing takes priority over recorder input failures.
+     */
+    fun checkBluetoothRoute(snapshot: BluetoothRouteSnapshot): InterruptionFallback? {
+        val expectedRoute = snapshot.expectedRoute
+        if (!isBluetoothRoute(expectedRoute)) return InterruptionFallback.UNSUPPORTED
+        if (snapshot.expectedCommunicationId == null) return InterruptionFallback.ROUTE
+        return when {
+            snapshot.communicationId == null || snapshot.communicationRoute == null ->
+                InterruptionFallback.ROUTE
+            !isSupportedRoute(snapshot.communicationRoute) -> InterruptionFallback.UNSUPPORTED
+            snapshot.communicationId != snapshot.expectedCommunicationId ||
+                snapshot.communicationRoute != expectedRoute -> InterruptionFallback.ROUTE
+            snapshot.matchingOutputId != snapshot.communicationId ->
+                InterruptionFallback.ROUTE
+            snapshot.silenced -> InterruptionFallback.SILENCED
+            snapshot.inputRoute != expectedRoute -> if (snapshot.inputRoute == null) {
+                InterruptionFallback.ROUTE
+            } else {
+                InterruptionFallback.UNSUPPORTED
+            }
+            snapshot.inputId == null -> InterruptionFallback.ROUTE
+            snapshot.expectedInputId != null &&
+                snapshot.expectedInputId != snapshot.inputId -> InterruptionFallback.ROUTE
+            snapshot.matchingInputId != snapshot.inputId -> InterruptionFallback.ROUTE
+            else -> null
+        }
+    }
+
     private fun isSupportedRoute(route: InterruptionRoute?): Boolean =
-        route == InterruptionRoute.EARPIECE || route == InterruptionRoute.SPEAKER
+        route == InterruptionRoute.EARPIECE || route == InterruptionRoute.SPEAKER ||
+            isBluetoothRoute(route)
 }
 
 /**
  * Playback-only, privacy-sensitive Android capture for natural interruption.
  *
  * `VOICE_COMMUNICATION`, AEC/NS armed before start (never AGC), availability and activation
- * reported separately; routes are only observed, never selected. [open]/[read] run off Main;
- * [read] is bounded nonblocking polling with short sleeps and no lock across waits or binder
- * calls. [close] may race from Main: it prevents any later start, stops at most once, and
- * releases recorder/effects exactly once. After a normal close [checkRoute] still compares
- * the stored built-in communication baseline with the current platform device
- * (ROUTE/UNSUPPORTED/null); before open or after a failed open it returns CAPTURE. No PCM is
- * written to disk or logs.
+ * reported separately; routes are only observed, never selected. Built-in earpiece/speaker
+ * routes are supported as before, and Bluetooth SCO/LE only with an explicit selected
+ * expected device ID plus unique matching-profile input and communication output; device
+ * names and addresses are never read. [open]/[read] run off Main; [read] is bounded nonblocking
+ * polling with short sleeps and no lock across waits or binder calls. [close] may race from
+ * Main: it prevents any later start, stops at most once, and releases recorder/effects exactly
+ * once. After a normal close [checkRoute] still compares the stored baseline (including the
+ * pinned Bluetooth input and mute for Bluetooth) with the current platform devices
+ * (ROUTE/UNSUPPORTED/SILENCED/null); before open or after a failed open it returns CAPTURE.
+ * No PCM or device identifiers are written to disk or logs.
  */
-internal class CommunicationCapture(context: Context) : MonitorCapture {
+internal class CommunicationCapture(
+    context: Context,
+    private val expectedDeviceId: Int? = null,
+) : MonitorCapture {
     private val appContext = context.applicationContext ?: context
     private val audioManager: AudioManager? = appContext.getSystemService(AudioManager::class.java)
     private val lock = Any()
@@ -132,14 +240,28 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
                 PackageManager.PERMISSION_GRANTED
             ) throw OpenAbort(InterruptionFallback.CAPTURE)
             val manager = audioManager ?: throw OpenAbort(InterruptionFallback.UNSUPPORTED)
-            val communication = runCatching { manager.communicationDevice }.getOrNull()
-            route = routeForDeviceType(communication?.type)
+            val communication = readCommunication(manager)
+            route = communication.route
             synchronized(lock) {
                 created.route = route
-                created.communicationDeviceId = communication?.id
+                created.communicationDeviceId = communication.id
             }
-            CommunicationCapturePolicy.initialRouteFallback(route)?.let { throw OpenAbort(it) }
+            CommunicationCapturePolicy.openRouteFallback(
+                expectedId = expectedDeviceId,
+                actualId = communication.id,
+                actualRoute = route,
+                matchingOutputId = communication.matchingOutputId,
+            )?.let { throw OpenAbort(it) }
             if (isClosed(created)) throw OpenAbort(InterruptionFallback.CAPTURE)
+            val preStartBluetoothInputId = if (isBluetoothRoute(route)) {
+                if (isBluetoothSilenced(manager)) {
+                    throw OpenAbort(InterruptionFallback.SILENCED)
+                }
+                matchingInputId(manager, route)
+                    ?: throw OpenAbort(InterruptionFallback.ROUTE)
+            } else {
+                null
+            }
             val minBufferSize = runCatching {
                 AudioRecord.getMinBufferSize(
                     INTERRUPTION_SAMPLE_RATE,
@@ -188,9 +310,23 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
                 }.getOrDefault(false)
             ) throw OpenAbort(InterruptionFallback.CAPTURE)
             aecActive = verifyEffects(created)
-            val routed = runCatching { recorder.routedDevice }.getOrNull()
-            if (routed != null && !isBuiltInMic(routed.type)) {
-                throw OpenAbort(InterruptionFallback.UNSUPPORTED)
+            if (isBluetoothRoute(route)) {
+                val check = checkBluetoothCapture(
+                    manager = manager,
+                    recorder = recorder,
+                    expectedCommunicationId = communication.id,
+                    expectedRoute = route,
+                    expectedInputId = preStartBluetoothInputId,
+                )
+                if (isClosed(created)) throw OpenAbort(InterruptionFallback.CAPTURE)
+                if (check.failure != null) throw OpenAbort(check.failure)
+                if (!check.recording) throw OpenAbort(InterruptionFallback.CAPTURE)
+                synchronized(lock) { created.inputDeviceId = check.inputId }
+            } else {
+                val routed = runCatching { recorder.routedDevice }.getOrNull()
+                if (routed != null && !isBuiltInMic(routed.type)) {
+                    throw OpenAbort(InterruptionFallback.UNSUPPORTED)
+                }
             }
             val status = synchronized(lock) {
                 if (created.closed) {
@@ -361,6 +497,21 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
         return try {
             if (isClosed(use.session)) {
                 checkClosedRoute()
+            } else if (isBluetoothRoute(use.route)) {
+                val manager = audioManager ?: return InterruptionFallback.UNSUPPORTED
+                val check = checkBluetoothCapture(
+                    manager = manager,
+                    recorder = use.recorder,
+                    expectedCommunicationId = use.communicationDeviceId,
+                    expectedRoute = use.route,
+                    expectedInputId = use.inputDeviceId,
+                )
+                when {
+                    isClosed(use.session) -> checkClosedRoute()
+                    check.failure != null -> check.failure
+                    !check.recording -> InterruptionFallback.CAPTURE
+                    else -> null
+                }
             } else {
                 val manager = audioManager ?: return InterruptionFallback.UNSUPPORTED
                 val communication = runCatching { manager.communicationDevice }.getOrNull()
@@ -381,8 +532,9 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
                 }.getOrDefault(false)
                 val routeFailure = CommunicationCapturePolicy.checkRoute(
                     use.communicationDeviceId, use.route, communication?.id,
-                    routeForDeviceType(communication?.type), recorderDevice != null,
-                    isBuiltInMic(recorderDevice?.type), available, use.recordingStarted, silenced,
+                    CommunicationCapturePolicy.routeForDeviceType(communication?.type),
+                    recorderDevice != null, isBuiltInMic(recorderDevice?.type), available,
+                    use.recordingStarted, silenced,
                 )
                 when {
                     isClosed(use.session) -> checkClosedRoute()
@@ -396,20 +548,41 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
         }
     }
 
-    /** After normal close, compare stored supported baseline with the current platform device. */
+    /** After normal close, compare the stored baseline and pinned Bluetooth input availability. */
     private fun checkClosedRoute(): InterruptionFallback? {
         val baseline = synchronized(lock) {
             val current = session
             if (lifecycle == Lifecycle.CLOSED && current != null && current.opened) {
-                current.communicationDeviceId to current.route
+                ClosedBaseline(
+                    current.communicationDeviceId,
+                    current.route,
+                    current.inputDeviceId,
+                )
             } else {
                 null
             }
         } ?: return InterruptionFallback.CAPTURE
         val manager = audioManager ?: return InterruptionFallback.UNSUPPORTED
-        val communication = runCatching { manager.communicationDevice }.getOrNull()
-        return CommunicationCapturePolicy.checkCommunicationRoute(
-            baseline.first, baseline.second, communication?.id, routeForDeviceType(communication?.type),
+        val communication = readCommunication(manager)
+        if (!isBluetoothRoute(baseline.route)) {
+            return CommunicationCapturePolicy.checkCommunicationRoute(
+                baseline.communicationId, baseline.route,
+                communication.id, communication.route,
+            )
+        }
+        return CommunicationCapturePolicy.checkBluetoothRoute(
+            BluetoothRouteSnapshot(
+                expectedCommunicationId = baseline.communicationId,
+                expectedRoute = baseline.route,
+                expectedInputId = baseline.inputId,
+                communicationId = communication.id,
+                communicationRoute = communication.route,
+                matchingOutputId = communication.matchingOutputId,
+                inputId = baseline.inputId,
+                inputRoute = baseline.route,
+                matchingInputId = matchingInputId(manager, baseline.route),
+                silenced = isBluetoothSilenced(manager),
+            ),
         )
     }
 
@@ -422,9 +595,102 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
             current.uses += 1
             OpenUse(
                 current, recorder, current.communicationDeviceId,
-                current.route, current.recordingStarted,
+                current.route, current.inputDeviceId, current.recordingStarted,
             )
         }
+    }
+
+    private fun readCommunication(manager: AudioManager): CommunicationSnapshot {
+        val device = runCatching { manager.communicationDevice }.getOrNull()
+        val route = CommunicationCapturePolicy.routeForDeviceType(device?.type)
+        val matchingOutputId = if (isBluetoothRoute(route)) {
+            matchingBluetoothId(
+                runCatching { manager.getAvailableCommunicationDevices() }.getOrNull(),
+                route,
+            )
+        } else {
+            null
+        }
+        return CommunicationSnapshot(device?.id, route, matchingOutputId)
+    }
+
+    /** Shared strict check for Bluetooth after start, during capture, and after close. */
+    private fun checkBluetoothCapture(
+        manager: AudioManager,
+        recorder: AudioRecord,
+        expectedCommunicationId: Int?,
+        expectedRoute: InterruptionRoute?,
+        expectedInputId: Int?,
+    ): BluetoothCaptureCheck {
+        val communication = readCommunication(manager)
+        val configurationResult = runCatching { recorder.activeRecordingConfiguration }
+        val configuration = configurationResult.getOrNull()
+        val routed = runCatching { recorder.routedDevice }.getOrNull()
+        val configured = runCatching { configuration?.audioDevice }.getOrNull()
+        val recording = runCatching {
+            recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        }.getOrDefault(false)
+        val input = CommunicationCapturePolicy.resolveBluetoothInput(
+            routed = routed?.let { RecorderInput(it.id, it.type) },
+            configured = configured?.let { RecorderInput(it.id, it.type) },
+            recording = recording,
+        )
+        val failure = CommunicationCapturePolicy.checkBluetoothRoute(
+            BluetoothRouteSnapshot(
+                expectedCommunicationId = expectedCommunicationId,
+                expectedRoute = expectedRoute,
+                expectedInputId = expectedInputId,
+                communicationId = communication.id,
+                communicationRoute = communication.route,
+                matchingOutputId = communication.matchingOutputId,
+                inputId = input?.id,
+                inputRoute = input?.let {
+                    CommunicationCapturePolicy.routeForDeviceType(it.type)
+                },
+                matchingInputId = matchingInputId(manager, expectedRoute),
+                silenced = isBluetoothSilenced(
+                    manager,
+                    configuration,
+                    configurationResult.isFailure,
+                ),
+            ),
+        )
+        return BluetoothCaptureCheck(failure, input?.id, recording)
+    }
+
+    private fun matchingBluetoothId(
+        devices: List<AudioDeviceInfo>?,
+        route: InterruptionRoute?,
+    ): Int? {
+        if (!isBluetoothRoute(route)) return null
+        return devices
+            ?.singleOrNull {
+                CommunicationCapturePolicy.routeForDeviceType(it.type) == route
+            }
+            ?.id
+    }
+
+    private fun matchingInputId(manager: AudioManager, route: InterruptionRoute?): Int? =
+        matchingBluetoothId(
+            runCatching {
+                manager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            }.getOrNull()?.asList(),
+            route,
+        )
+
+    /** Bluetooth privacy checks fail closed if the platform getters throw. */
+    private fun isBluetoothSilenced(
+        manager: AudioManager,
+        configuration: AudioRecordingConfiguration? = null,
+        configurationFailed: Boolean = false,
+    ): Boolean {
+        val clientSilenced = if (configurationFailed) {
+            true
+        } else {
+            runCatching { configuration?.isClientSilenced == true }.getOrDefault(true)
+        }
+        val systemMuted = runCatching { manager.isMicrophoneMute }.getOrDefault(true)
+        return clientSilenced || systemMuted
     }
 
     private fun releaseUse(session: Session) {
@@ -504,18 +770,28 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
         aecAvailable = aecAvailable, aecActive = aecActive, fallback = fallback,
     )
 
-    private fun routeForDeviceType(type: Int?): InterruptionRoute? = when (type) {
-        null -> null
-        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> InterruptionRoute.EARPIECE
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> InterruptionRoute.SPEAKER
-        else -> InterruptionRoute.OTHER
-    }
-
     private fun isBuiltInMic(type: Int?): Boolean = type == AudioDeviceInfo.TYPE_BUILTIN_MIC
     private fun onMainThread(): Boolean = Looper.myLooper() == Looper.getMainLooper()
 
     private enum class Lifecycle { NEW, OPENING, OPEN, CLOSED }
+
+    private data class CommunicationSnapshot(
+        val id: Int?,
+        val route: InterruptionRoute?,
+        val matchingOutputId: Int?,
+    )
+
+    private data class BluetoothCaptureCheck(
+        val failure: InterruptionFallback?,
+        val inputId: Int?,
+        val recording: Boolean,
+    )
+
+    private data class ClosedBaseline(
+        val communicationId: Int?,
+        val route: InterruptionRoute?,
+        val inputId: Int?,
+    )
 
     private class Session {
         var uses = 0
@@ -527,6 +803,7 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
         var noiseSuppressor: NoiseSuppressor? = null
         var route: InterruptionRoute? = null
         var communicationDeviceId: Int? = null
+        var inputDeviceId: Int? = null
         var recordingStarted = false
         var stopCalled = false
         var stopInFlight = false
@@ -537,6 +814,7 @@ internal class CommunicationCapture(context: Context) : MonitorCapture {
         val recorder: AudioRecord,
         val communicationDeviceId: Int?,
         val route: InterruptionRoute?,
+        val inputDeviceId: Int?,
         val recordingStarted: Boolean,
     )
 
