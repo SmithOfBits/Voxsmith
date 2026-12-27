@@ -11,7 +11,9 @@ Voxsmith is an independent, experimental Android app for voice conversations wit
 - Optional (off by default): **Natural interruption** on supported built-in earpiece/speaker routes, and **Background conversations** with notification controls.
 - **Automatic microphone mute** and **Call sound effects** are independent settings. Both are on by default, and changes apply to the next call.
 
-Voxsmith intentionally uses native Android on-device speech recognition and offline TTS instead of another engine. It bundles no models and has no cloud fallback. Install on-device recognition and an offline text-to-speech (TTS) voice for US English (`en-US`), UK English (`en-GB`), or Greek (`el-GR`). Availability varies by device.
+Voxsmith intentionally uses native Android on-device speech recognition and offline TTS instead of another engine. It bundles no models and has no cloud fallback. You can select US English (`en-US`), UK English (`en-GB`), or Greek (`el-GR`). Calls require both on-device speech recognition and an offline text-to-speech (TTS) voice for the selected language.
+
+**Greek (`el-GR`) — current limitation:** Greek was not listed in the available speech language packs on the Samsung Galaxy S23+ and S26 Ultra devices tested. If your device lacks either on-device Greek recognition or an offline Greek voice, use an installed English option for now. Improving Greek support is planned for a future release.
 
 **Call sound effects** controls only taps on Voxsmith's call screen. Voxsmith cannot currently disable recognition tones, such as those heard between Listening and Waiting. Android's public speech recognition API does not expose a switch for them.
 
