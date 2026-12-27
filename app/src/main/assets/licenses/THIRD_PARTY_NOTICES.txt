@@ -1,9 +1,13 @@
 Third-party software notices
 ============================
 
-Voxsmith includes or links against the following third-party software, each
-licensed under the Apache License, Version 2.0. The full license text is
-provided offline in APACHE-2.0.txt in this directory.
+Voxsmith includes or links against the following third-party software.
+
+Apache License, Version 2.0 components
+--------------------------------------
+
+The following components are licensed under the Apache License, Version 2.0.
+The full license text is provided offline in APACHE-2.0.txt in this directory.
 
 - AndroidX libraries (including Jetpack Compose, Activity, Lifecycle, and Test)
   Copyright The Android Open Source Project. Licensed under the Apache License,
@@ -17,3 +21,35 @@ provided offline in APACHE-2.0.txt in this directory.
   Copyright The Guava Authors. Licensed under the Apache License, Version 2.0.
 - JSpecify
   Copyright JSpecify Authors. Licensed under the Apache License, Version 2.0.
+
+Mozilla Public License 2.0 component: Public Suffix List
+--------------------------------------------------------
+
+The OkHttp code is Apache-licensed as listed above. Separately, the
+com.squareup.okhttp3:okhttp-android:5.5.1 artifact bundles a binary Public Suffix
+List database, which is governed by the Mozilla Public License, Version 2.0
+(MPL 2.0). The Public Suffix List is a Mozilla initiative maintained by the
+community: https://publicsuffix.org/. Voxsmith includes that database
+unmodified as assets/PublicSuffixDatabase.list (132,737 bytes; SHA-256
+c75ab827afd7ffff59a51b14729c25dbfc3b45237eb40ccf02bec7b7d44304a4).
+
+Public Suffix List notice (preserved from the OkHttp 5.5.1 snapshot NOTICE):
+
+Note that public_suffix_list.dat is compiled from The Public Suffix List:
+https://publicsuffix.org/list/public_suffix_list.dat
+
+It is subject to the terms of the Mozilla Public License, v. 2.0:
+https://mozilla.org/MPL/2.0/
+
+The exact commit-pinned snapshot source below is separate from that rolling
+URL and is available at no charge:
+https://raw.githubusercontent.com/square/okhttp/be5151ac3b63d3db405b9dbb62632c36cc6a657e/okhttp/src/jvmTest/resources/okhttp3/internal/publicsuffix/public_suffix_list.dat
+
+Snapshot provenance: OkHttp parent-5.5.1 commit
+be5151ac3b63d3db405b9dbb62632c36cc6a657e; VERSION 2024-11-26_09-06-27_UTC;
+PSL COMMIT bf32ba1ae6228a185ebf297d636f1c6541149c45; 317,157 bytes; SHA-256
+986879fc41f0a5cc65f5e7d88fa68f6f0d9c366bb620418b8b8045f61a134077.
+
+The full MPL 2.0 text is provided offline in MPL-2.0.txt in this directory.
+Voxsmith's MIT license does not alter the MPL 2.0 terms for the Public Suffix
+List database or limit MPL 2.0 rights.

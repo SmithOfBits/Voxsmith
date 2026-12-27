@@ -361,3 +361,13 @@ These v0.2.0 regression checks remain applicable; v0.2.0 results are historical 
 - Trigger an unsupported form: verify the app directs completion in another OpenCode client and keeps the turn pending until resolved there.
 - Verify busy sessions, reconnect without prompt resubmission, bounded-history confirmation failure, another user message during a turn, and unsupported speech services produce clear errors.
 - Confirm no telemetry, analytics, ads, accounts, or additional backend traffic; requests target only the configured OpenCode origin (aside from configured platform speech services). Report every command/check actually run; leave device-dependent failures or skipped checks explicit.
+
+## Third-party notices and redistribution
+
+- Ship Voxsmith's [MIT license](../LICENSE) and all four license/notice assets in `assets/licenses/` (`THIRD_PARTY_NOTICES.txt`, `APACHE-2.0.txt`, `MPL-2.0.txt`, and `MIT.txt`) alongside the APK, with access to the corresponding source link in the notices.
+- Keep the exact unmodified Public Suffix List snapshot available at no charge; if the commit-pinned URL cannot stay reachable, mirror the exact unmodified `public_suffix_list.dat` alongside the notices.
+- Recheck notices, provenance, and hashes when upgrading OkHttp or its bundled list.
+- Provenance and hashes: `com.squareup.okhttp3:okhttp-android:5.5.1` bundles unmodified `assets/PublicSuffixDatabase.list`, 132,737 bytes, SHA-256 `c75ab827afd7ffff59a51b14729c25dbfc3b45237eb40ccf02bec7b7d44304a4`; source snapshot `public_suffix_list.dat` from OkHttp parent-5.5.1 commit `be5151ac3b63d3db405b9dbb62632c36cc6a657e`, 317,157 bytes, SHA-256 `986879fc41f0a5cc65f5e7d88fa68f6f0d9c366bb620418b8b8045f61a134077`, VERSION `2024-11-26_09-06-27_UTC`, PSL COMMIT `bf32ba1ae6228a185ebf297d636f1c6541149c45`, available at the notices' commit-pinned URL.
+- Verify the packaged `MIT.txt` is a byte-for-byte copy of the root `LICENSE`; `MPL-2.0.txt` has whitespace-only normalization (removal of one trailing ASCII space on line 38 of the official text) with no legal text change.
+
+The installed v0.4.1 APK checksum above predates these license asset updates and must not be used to identify a rebuilt APK.

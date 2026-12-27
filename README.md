@@ -65,6 +65,6 @@ Requires Android 13+ (API 33+; target 37) with on-device recognition and offline
 
 ## License and documentation
 
-MIT licensed: [LICENSE](LICENSE). Third-party notices: [THIRD_PARTY_NOTICES.txt](app/src/main/assets/licenses/THIRD_PARTY_NOTICES.txt) and [APACHE-2.0.txt](app/src/main/assets/licenses/APACHE-2.0.txt).
+Voxsmith is MIT licensed: [LICENSE](LICENSE). Third-party notices and license texts: [THIRD_PARTY_NOTICES.txt](app/src/main/assets/licenses/THIRD_PARTY_NOTICES.txt), [APACHE-2.0.txt](app/src/main/assets/licenses/APACHE-2.0.txt), and [MPL-2.0.txt](app/src/main/assets/licenses/MPL-2.0.txt); the APK also bundles this MIT license as [MIT.txt](app/src/main/assets/licenses/MIT.txt). The Public Suffix List snapshot bundled by OkHttp is under MPL 2.0; its corresponding source is available at no charge at the [commit-pinned snapshot source](https://raw.githubusercontent.com/square/okhttp/be5151ac3b63d3db405b9dbb62632c36cc6a657e/okhttp/src/jvmTest/resources/okhttp3/internal/publicsuffix/public_suffix_list.dat).
 
 Details: [Architecture](docs/architecture.md) · [Protocol](docs/protocol.md) · [Testing](docs/testing.md) · [Roadmap](docs/roadmap.md).
