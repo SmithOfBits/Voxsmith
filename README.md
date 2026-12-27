@@ -45,6 +45,14 @@ Requires Android 13+ (API 33+; target 37) with on-device recognition and offline
    Replace the example with your server's origin. In Voxsmith, enter that origin and only the raw code suffix from the printed link (not the link). Codes expire after 5 minutes and work once. Or use username `opencode` and password, then **Test & save**.
 2. Choose language, rate, and features in **Settings** (next call). Press **Start call** on a session; recording starts then.
 
+### Using Voxsmith alongside OpenCode Mobile
+
+If you use both apps on the same phone, notification sounds from the active session may interrupt Voxsmith’s speech and trigger **Resume audio**.
+
+If this happens, **mute notifications for that session in OpenCode Mobile**, not the microphone in Voxsmith. You can leave notifications on for other sessions.
+
+This workaround restored spoken replies on a Samsung Galaxy S26 Ultra running Android 17.
+
 ## Controls and limitations
 
 - **Mute / Unmute:** closes microphone and interruption monitor until Unmute without stopping audio. Notification Unmute requires unlock.
