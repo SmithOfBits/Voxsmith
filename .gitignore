@@ -24,9 +24,43 @@ misc.xml
 deploymentTargetDropDown.xml
 render.experimental.xml
 
-# Keystore files
+# Environment files (safe examples only; never put secrets in them)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Signing configuration
+*[kK]ey[sS]tore*.properties
+signing*.properties
+*[-._]signing*.properties
+*Signing*.properties
+key.properties
+*[-._]key.properties
+key-*.properties
+key.*.properties
+*Key.properties
+key[A-Z]*.properties
+
+# Keystore and private key files
 *.jks
 *.keystore
+*.pem
+*.key
+*.p12
+*.pfx
+*.bks
+*.pkcs12
+*.pk8
+*.pkcs8
+*.ppk
+*.jceks
+*.bcfks
+*.p8
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
 
 # Google Services (e.g. APIs or Firebase)
 google-services.json
