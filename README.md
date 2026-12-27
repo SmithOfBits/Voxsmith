@@ -20,9 +20,10 @@ Voxsmith intentionally uses native Android on-device speech recognition and offl
 
 ## Testing and roadmap
 
-- Voxsmith has primarily been tested on a Samsung Galaxy S23+ running Android 17. Compatibility with other devices is not guaranteed. See [v0.4.2 verification status](docs/testing.md#v042-verification-status) and historical [v0.4.1 results](docs/testing.md#v041-verification-status).
-- In limited v0.4.1 testing, disabling automatic mute prevented muting during prolonged silence. Tones between Listening and Waiting remained audible with either sound setting. Locked-screen silence recovery and the full physical checklist remain unverified.
-- Pre-release field report (earlier APK still labeled **v0.4.1 (5)**; separate from final v0.4.2 verification): on a Samsung Galaxy S26 Ultra running Android 17, the user reported playback and Natural interruption worked on every output tested, including Bluetooth; select a headset explicitly from **Audio**. This does not cover every SCO/LE, hardware, forced-fallback, or edge-case path; see [v0.4.2 verification status](docs/testing.md#v042-verification-status).
+- Voxsmith has primarily been tested on a Samsung Galaxy S23+ running Android 17, mostly with v0.4.1-era builds; compatibility with other devices is not guaranteed. See [v0.4.2 verification status](docs/testing.md#v042-verification-status) for signed-APK, installation, automated, emulator, historical v0.4.1, and field-report checks and limits.
+- In limited v0.4.1 testing, disabling automatic mute prevented muting during prolonged silence, and Listening/Waiting tones remained audible with either sound setting; locked-screen silence recovery and the full physical checklist remain unverified.
+- **Final signed v0.4.2 field report (Samsung Galaxy S26 Ultra, Android 17):** The user reported playback and Natural interruption working on the final signed APK. This does not establish every audio output, both Bluetooth profiles (SCO/LE), forced fallback, or other edge cases, and no full field acceptance is claimed.
+- **Earlier S26 Ultra field report (prior pre-release build, not the final signed APK):** On Android 17, the user reported playback and Natural interruption worked on every output tested, including Bluetooth (select a headset explicitly from **Audio**).
 - **Candidates (not promises):** UI/accessibility polish, explicit remote interrupt, and richer permission/form support ([Roadmap](docs/roadmap.md)).
 
 ## Build and install
@@ -36,7 +37,7 @@ adb -s "DEVICE_SERIAL" install -r app/build/outputs/apk/debug/app-debug.apk
 
 Replace `DEVICE_SERIAL` with the target serial from `adb devices`; confirm first.
 
-To keep app data, update with the same signing key. Debug keys can differ between machines. If the signature differs, stop rather than uninstalling or clearing data. Never enter secrets via `adb`/logcat or run instrumentation on personal phones ([Testing](docs/testing.md)).
+To keep app data, update with the same signing key. Debug keys can differ between machines; for the signed release APK, verify it uses the same release certificate as the installed app, end any active background call, and install in place. If the signature differs, stop rather than uninstalling or clearing data. Never enter secrets via `adb`/logcat or run instrumentation on personal phones ([Testing](docs/testing.md)).
 
 ## Setup and first call
 
