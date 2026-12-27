@@ -1,4 +1,4 @@
-# Voxsmith v0.4.1
+# Voxsmith v0.4.2
 
 Voxsmith is an independent, experimental Android app for voice conversations with OpenCode. Choose a session, speak a prompt, and hear the reply read aloud. This is not an official OpenCode app and is not affiliated with or endorsed by OpenCode or its maintainers.
 
@@ -8,7 +8,8 @@ Voxsmith is an independent, experimental Android app for voice conversations wit
 
 - Connects over HTTPS to OpenCode v2.6.7's experimental API via password or one-time code. Lists sessions with titles and directories. Runs multiple turns after **Start call**.
 - **Streaming responses** (default on) may speak eligible tool-free replies early on verified servers. Other turns wait for the saved reply. Later conflicts may silence audio; played audio cannot be recalled.
-- Optional (off by default): **Natural interruption** on supported built-in earpiece/speaker routes, and **Background conversations** with notification controls.
+- Optional (off by default): **Natural interruption** on supported built-in earpiece/speaker routes or, when explicitly selected from **Audio**, a compatible Bluetooth call headset with a supported matching headset microphone; unsupported routes use manual **Stop speaking**. Also optional: **Background conversations** with notification controls.
+- **Bluetooth call-headset routing:** with a Bluetooth call headset explicitly selected from **Audio**, replies wait for Android to confirm the route; a playback fallback with that headset still available pauses and retries it once per reply for up to 3 seconds, resuming without replay only on same-device confirmation. Timeouts do not fall back to the phone, and loss, **Stop speaking**/**End**, privacy pause, or failed recovery never trigger automatic playback.
 - **Automatic microphone mute** and **Call sound effects** are independent settings. Both are on by default, and changes apply to the next call.
 
 Voxsmith intentionally uses native Android on-device speech recognition and offline TTS instead of another engine. It bundles no models and has no cloud fallback. You can select US English (`en-US`), UK English (`en-GB`), or Greek (`el-GR`). Calls require both on-device speech recognition and an offline text-to-speech (TTS) voice for the selected language.
@@ -19,9 +20,9 @@ Voxsmith intentionally uses native Android on-device speech recognition and offl
 
 ## Testing and roadmap
 
-- Voxsmith has primarily been tested on a Samsung Galaxy S23+ running Android 17. Compatibility with other devices is not guaranteed. See [automated results and field checks](docs/testing.md#v041-verification-status).
+- Voxsmith has primarily been tested on a Samsung Galaxy S23+ running Android 17. Compatibility with other devices is not guaranteed. See [v0.4.2 verification status](docs/testing.md#v042-verification-status) and historical [v0.4.1 results](docs/testing.md#v041-verification-status).
 - In limited v0.4.1 testing, disabling automatic mute prevented muting during prolonged silence. Tones between Listening and Waiting remained audible with either sound setting. Locked-screen silence recovery and the full physical checklist remain unverified.
-- In a pre-release test on a Samsung Galaxy S26 Ultra running Android 17, the user reported that playback and Natural interruption worked on every output tested, including Bluetooth. Select the headset explicitly from **Audio**. See [field results and limitations](docs/testing.md#unreleased-after-v041).
+- Pre-release field report (earlier APK still labeled **v0.4.1 (5)**; separate from final v0.4.2 verification): on a Samsung Galaxy S26 Ultra running Android 17, the user reported playback and Natural interruption worked on every output tested, including Bluetooth; select a headset explicitly from **Audio**. This does not cover every SCO/LE, hardware, forced-fallback, or edge-case path; see [v0.4.2 verification status](docs/testing.md#v042-verification-status).
 - **Candidates (not promises):** UI/accessibility polish, explicit remote interrupt, and richer permission/form support ([Roadmap](docs/roadmap.md)).
 
 ## Build and install
@@ -63,7 +64,7 @@ This workaround restored spoken replies on a Samsung Galaxy S26 Ultra running An
 - **End:** Stops the local call and discards any unsent follow-up. Remote work may continue. Leaving the app or locking the screen ends the call unless **Background conversations** is on.
 - **Resume audio:** resumes after transient audio-focus or phone-mode interruption.
 - **Automatic microphone mute:** After three consecutive silent recognition results, the default is to mute and wait for **Unmute**. Turn this off to keep retrying during silence. Retries have short listening gaps and can increase battery use and microphone exposure. Manual mute always takes priority.
-- **Natural interruption:** monitors the microphone during playback on supported built-in earpiece/speaker routes, using RAM-only audio. One confirmed interruption stops the reply and queues at most one follow-up after settlement. Support and short-word capture vary.
+- **Natural interruption:** off by default. Monitors the microphone during playback on supported built-in earpiece/speaker routes or, when explicitly selected from **Audio**, a compatible Bluetooth call headset. Bluetooth monitoring requires a matching headset microphone; it rejects a phone-mic route. Unsupported routes (such as A2DP-only, wired, and USB) use manual **Stop speaking**. Uses RAM-only audio; one confirmed interruption stops the reply and queues at most one follow-up after settlement. Support and short-word capture vary.
 - Speech cleaning is heuristic. Sensitive prose may be read aloud. Permissions allow only `once`/`reject`. Forms accept one simple text field; resolve others in OpenCode. Reconnect never resubmits prompts.
 - **Background conversations** cannot guarantee screen-off or lock-screen use or bypass OEM limits; no wake lock is used. When enabled, use the notification to mute, unmute, or end the call.
 

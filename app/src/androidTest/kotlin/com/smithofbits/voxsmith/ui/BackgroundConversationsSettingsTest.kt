@@ -65,7 +65,7 @@ class BackgroundConversationsSettingsTest {
                 }
             }
         }
-        compose.onNodeWithText("v0.4.1").assertIsDisplayed()
+        compose.onNodeWithText("v0.4.2").assertIsDisplayed()
         compose.onNodeWithText("Background conversations").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(BACKGROUND_DESCRIPTION).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("microphone may remain active until you mute or end the call", substring = true)

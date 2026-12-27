@@ -75,7 +75,7 @@ import kotlin.math.round
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val APP_VERSION = "0.4.1"
+private const val APP_VERSION = "0.4.2"
 private const val BACKGROUND_CONVERSATIONS_DESCRIPTION =
     "Keep the call running in the background or with the screen locked. The microphone may remain active until you mute or end the call. Ongoing notification controls show call status and provide Mute, Unmute, and End. Applies to the next call."
 private const val AUTOMATIC_MICROPHONE_MUTE_DESCRIPTION =
